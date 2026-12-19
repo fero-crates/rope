@@ -53,6 +53,19 @@ use tree::{
     node_chunk_at_line, node_is_char_boundary, node_line_to_byte, node_line_to_char,
 };
 
+/// Leaf chunk split policy used during bulk construction of a [`Rope`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitPolicy {
+    /// Prefer splitting leaf chunks immediately after line breaks (`\n` or
+    /// standalone `\r`) within the legal B-tree window so normal source lines
+    /// remain contiguous inside a single chunk. This is the default used by
+    /// [`Rope::from_str`].
+    LineBreak,
+    /// Split leaf chunks near the midpoint without scanning for line breaks
+    /// (still preserving UTF-8 character boundaries and `\r\n` pairs).
+    Midpoint,
+}
+
 /// A UTF-8 text buffer backed by a copy-on-write B-tree.
 ///
 /// Cloning a `Rope` is `O(1)` and shares all underlying tree nodes via `Arc`.
@@ -97,6 +110,46 @@ impl Rope {
     pub fn from_str(s: &str) -> Rope {
         Rope {
             tree: Tree::from_str(s),
+        }
+    }
+
+    /// Constructs a `Rope` from `s` using the chosen [`SplitPolicy`].
+    pub fn from_str_with_policy(s: &str, policy: SplitPolicy) -> Rope {
+        match policy {
+            SplitPolicy::LineBreak => Rope {
+                tree: Tree::from_str(s),
+            },
+            SplitPolicy::Midpoint => Rope {
+                tree: Tree::from_str_midpoint(s),
+            },
+        }
+    }
+
+    /// Constructs a `Rope` from `s` in `O(n)` time, invoking
+    /// `choose_split(remaining, lo, hi)` whenever a chunk larger than the max
+    /// leaf size needs to be split.
+    ///
+    /// `lo..=hi` is the legal byte-offset window within `remaining` that
+    /// maintains B-tree balance invariants. If `choose_split` returns
+    /// `Some(idx)`, the split point is clamped to `[lo..=hi]` and adjusted to
+    /// a valid UTF-8 and `\r\n`-safe boundary; returning `None` falls back to
+    /// [`SplitPolicy::LineBreak`].
+    ///
+    /// ```
+    /// use rope::Rope;
+    ///
+    /// let text = "alpha;beta;gamma;".repeat(200);
+    /// let r = Rope::from_str_with_split(text.as_str(), |rem, lo, hi| {
+    ///     rem[..hi].rfind(';').map(|i| i + 1).filter(|&cut| cut >= lo)
+    /// });
+    /// assert_eq!(r.to_string(), text);
+    /// ```
+    pub fn from_str_with_split<F: FnMut(&str, usize, usize) -> Option<usize>>(
+        s: &str,
+        choose_split: F,
+    ) -> Rope {
+        Rope {
+            tree: Tree::from_str_with_split(s, choose_split),
         }
     }
 
@@ -658,7 +711,7 @@ impl Rope {
         Bytes::new(self.chunks(), self.len_bytes())
     }
 
-    /// Writes the entire rope directly to an [`std::io::Write`] sink without
+    /// Writes the entire rope directly to a `std::io::Write` sink without
     /// intermediate allocation.
     pub fn write_to<W: io::Write>(&self, w: &mut W) -> io::Result<()> {
         for chunk in self.chunks() {

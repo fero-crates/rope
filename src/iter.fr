@@ -220,10 +220,7 @@ pub struct Lines<'a> {
 impl<'a> Lines<'a> {
     pub(crate) fn new(source: RopeSlice<'a>) -> Lines<'a> {
         let mut chunks = source.chunks();
-        let first = match chunks.next() {
-            Some(c) => c,
-            None => "",
-        };
+        let first = chunks.next().unwrap_or("");
         Lines {
             source,
             chunks,

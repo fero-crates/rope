@@ -533,11 +533,7 @@ impl<'a> RopeSlice<'a> {
                     start_byte + byte_idx
                 };
                 let (raw_chunk, raw_b, raw_c, raw_l) = node_chunk_at_byte(root, query);
-                let clip_start = if raw_b < start_byte {
-                    start_byte - raw_b
-                } else {
-                    0
-                };
+                let clip_start = start_byte.saturating_sub(raw_b);
                 let raw_end = raw_b + raw_chunk.len();
                 let clip_end = if raw_end > end_byte {
                     end_byte - raw_b
@@ -589,7 +585,7 @@ impl<'a> RopeSlice<'a> {
         Bytes::new(self.chunks(), self.metrics.bytes)
     }
 
-    /// Writes the contents of this slice directly to an [`std::io::Write`] sink
+    /// Writes the contents of this slice directly to a `std::io::Write` sink
     /// without intermediate string allocation.
     pub fn write_to<W: io::Write>(&self, w: &mut W) -> io::Result<()> {
         for chunk in self.chunks() {

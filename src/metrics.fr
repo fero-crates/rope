@@ -243,6 +243,89 @@ pub(crate) fn safe_split_point(s: &str, target: usize) -> usize {
     cut
 }
 
+/// Clamps `desired` into `[lo..=hi]` and adjusts it to a valid UTF-8 character
+/// boundary that does not split a `\r\n` sequence (preferring to stay within
+/// `[lo..=hi]` whenever possible).
+pub(crate) fn clamp_custom_split(s: &str, lo: usize, hi: usize, desired: usize) -> usize {
+    let len = s.len();
+    if len <= 1 || lo >= hi {
+        return safe_split_point(s, desired);
+    }
+    let b = s.as_bytes();
+    let clamped = if desired < lo {
+        lo
+    } else if desired > hi {
+        hi
+    } else {
+        desired
+    };
+    let mut cut = s.floor_char_boundary(clamped);
+    if cut < lo {
+        cut = s.ceil_char_boundary(lo);
+    }
+    if cut > hi {
+        cut = s.floor_char_boundary(hi);
+    }
+    if cut == 0 || cut >= len {
+        return safe_split_point(s, clamped);
+    }
+    if b[cut - 1] == b'\r' && b[cut] == b'\n' {
+        if cut + 1 <= hi && cut + 1 < len {
+            cut += 1;
+        } else if cut >= lo + 1 && cut > 1 {
+            cut -= 1;
+        } else {
+            return safe_split_point(s, clamped);
+        }
+    }
+    cut
+}
+
+/// Finds a split point inside `[lo..=hi]` (nearest to `target`), preferring
+/// the position immediately after a line break (`\n` or standalone `\r`) so
+/// normal lines remain contiguous inside a single leaf chunk.
+///
+/// Falls back to a UTF-8/CRLF-safe split near `target` when no line break
+/// occurs inside `[lo..=hi]`.
+pub(crate) fn line_aware_split_point(s: &str, lo: usize, hi: usize, target: usize) -> usize {
+    let len = s.len();
+    if lo >= hi || len <= 1 {
+        return safe_split_point(s, target);
+    }
+    let b = s.as_bytes();
+    let hi_clamped = hi.min(len - 1);
+    let mut best: Option<usize> = None;
+    let mut best_dist: usize = usize::MAX;
+    let start_i = lo.saturating_sub(1);
+    let mut i = start_i;
+    while i < hi_clamped {
+        let byte = b[i];
+        let is_break_end = byte == b'\n' || (byte == b'\r' && (i + 1 >= len || b[i + 1] != b'\n'));
+        if is_break_end {
+            let cut = i + 1;
+            if cut >= lo && cut <= hi_clamped {
+                let dist = if cut >= target {
+                    cut - target
+                } else {
+                    target - cut
+                };
+                if dist < best_dist {
+                    best_dist = dist;
+                    best = Some(cut);
+                    if dist == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    match best {
+        Some(cut) => cut,
+        None => clamp_custom_split(s, lo, hi_clamped, target),
+    }
+}
+
 /// Returns `true` if `s` is non-empty and ends with `\r`.
 #[inline]
 pub(crate) fn ends_with_cr(s: &str) -> bool {

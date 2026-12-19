@@ -339,8 +339,8 @@ fn test_crlf_across_chunk_boundaries() {
         assert_eq!(r.line(1).len_bytes(), 1100);
     }
 
-    // 2. Construct two chunks where chunk 0 ends with '\r', then insert '\n'
-    //    at the exact chunk boundary!
+    // 2. Construct two chunks where chunk 0 ends with '\r', then insert '\n' at
+    //    the exact chunk boundary!
     let mut s = String::new();
     for _ in 0..767 {
         s.push('x');
@@ -354,7 +354,8 @@ fn test_crlf_across_chunk_boundaries() {
     assert_eq!(r.len_lines(), 2);
     let mut expected = s;
 
-    // Insert '\n' right after '\r' (at char 768) -> '\r' + '\n' merges into 1 line break!
+    // Insert '\n' right after '\r' (at char 768) -> '\r' + '\n' merges into 1
+    // line break!
     r.insert(768, "\n");
     ref_insert_char_str(&mut expected, 768, "\n");
     r.assert_invariants();
@@ -393,7 +394,8 @@ fn test_crlf_across_chunk_boundaries() {
     assert_eq!(left, exp2);
     assert_eq!(left.len_lines(), 2);
 
-    // 5. Append a small rope starting with '\n' onto a multi-chunk rope ending with '\r'.
+    // 5. Append a small rope starting with '\n' onto a multi-chunk rope ending
+    //    with '\r'.
     let mut big_cr = String::new();
     for _ in 0..3000 {
         big_cr.push('k');
@@ -404,7 +406,8 @@ fn test_crlf_across_chunk_boundaries() {
     r3.assert_invariants();
     assert_eq!(r3.len_lines(), 2);
 
-    // 6. Append a multi-chunk rope starting with '\n' onto a multi-chunk rope ending with '\r'.
+    // 6. Append a multi-chunk rope starting with '\n' onto a multi-chunk rope
+    //    ending with '\r'.
     let mut r4 = Rope::from_str(big_cr.as_str());
     let mut big_lf = String::from("\n");
     for _ in 0..3000 {
@@ -425,8 +428,8 @@ fn test_rope_slice_crlf_split_and_multichunk() {
     let r = Rope::from_str(text.as_str());
     r.assert_invariants();
 
-    // Slice starting right between '\r' and '\n' and ending right between '\r' and '\n',
-    // spanning multiple chunks!
+    // Slice starting right between '\r' and '\n' and ending right between '\r'
+    // and '\n', spanning multiple chunks!
     let first_cr = text.find('\r').unwrap();
     let last_cr = text.rfind('\r').unwrap();
     let start_b = first_cr + 1; // points to '\n'
@@ -444,7 +447,8 @@ fn test_rope_slice_crlf_split_and_multichunk() {
     assert_eq!(sub2, "line 0001 hello world!\r\n");
     assert!(sub2.as_str().is_some());
 
-    // Last two lines of slice: line ending in standalone '\r', then empty trailing line.
+    // Last two lines of slice: line ending in standalone '\r', then empty
+    // trailing line.
     let last_idx = slice.len_lines() - 1;
     assert_eq!(slice.line(last_idx), "");
     assert_eq!(slice.line(last_idx - 1), "line 0199 hello world!\r");
@@ -504,7 +508,8 @@ fn test_multilevel_btree_and_cow_snapshots() {
         snapshots.push((r.clone(), text.clone()));
     }
 
-    // Every single historical COW snapshot must remain completely isolated & intact!
+    // Every single historical COW snapshot must remain completely isolated &
+    // intact!
     assert!(!r.ptr_eq(&snapshots[0].0));
     for (snap_rope, snap_str) in snapshots.iter() {
         snap_rope.assert_invariants();
@@ -750,7 +755,8 @@ fn test_rope_slice_full_api_and_chunk_lookups() {
         }
     }
 
-    // Multi-chunk RopeSlice conversions, nested slicing, iterators, and equality
+    // Multi-chunk RopeSlice conversions, nested slicing, iterators, and
+    // equality
     let sl = r.slice(15, r.len_chars() - 12);
     assert!(sl.as_str().is_none());
     let expected = &text.as_str()[r.char_to_byte(15)..r.char_to_byte(r.len_chars() - 12)];
@@ -758,7 +764,8 @@ fn test_rope_slice_full_api_and_chunk_lookups() {
 
     // Nested char slice + byte slice
     let nested = sl.slice(5, sl.len_chars() - 5);
-    let nested_exp = &expected[ref_char_to_byte(expected, 5)..ref_char_to_byte(expected, ref_len_chars(expected) - 5)];
+    let nested_exp = &expected
+        [ref_char_to_byte(expected, 5)..ref_char_to_byte(expected, ref_len_chars(expected) - 5)];
     assert_slice_matches_str(nested, nested_exp);
     assert_eq!(nested, nested.to_rope());
     assert_eq!(nested.to_rope(), nested);
@@ -785,4 +792,70 @@ fn test_rope_slice_full_api_and_chunk_lookups() {
     assert_eq!(collected_chars, nested_exp);
     let collected_bytes: Vec<u8> = nested.bytes().collect();
     assert_eq!(collected_bytes.as_slice(), nested_exp.as_bytes());
+}
+
+#[test]
+fn test_line_aware_splitting_keeps_normal_lines_contiguous() {
+    let mut text = String::with_capacity(64_000);
+    for i in 0..1000 {
+        let _ = std::fmt::write(
+            &mut text,
+            format_args!("fn line_{:04}(x: usize) -> usize {{ x + {} }}\n", i, i),
+        );
+    }
+    let mut r = Rope::from_str(text.as_str());
+    r.assert_invariants();
+    assert_eq!(r.to_string(), text);
+
+    // Every single line of a normal source file sits inside one chunk (zero
+    // copy).
+    for i in 0..r.len_lines() {
+        assert!(
+            r.line(i).as_str().is_some(),
+            "line {} unexpectedly crossed a chunk boundary",
+            i
+        );
+    }
+
+    // Dynamic inserts that split leaves should also align on line breaks.
+    for k in 0..30 {
+        let line_idx = (k * 31) % (r.len_lines() - 1);
+        let pos = r.line_to_char(line_idx);
+        r.insert(pos, "// inserted comment line for dynamic leaf split\n");
+    }
+    r.assert_invariants();
+    for i in 0..r.len_lines() {
+        assert!(
+            r.line(i).as_str().is_some(),
+            "line {} crossed a chunk boundary after dynamic inserts",
+            i
+        );
+    }
+}
+
+#[test]
+fn test_custom_split_and_policy_preserve_invariants() {
+    let text = "alpha;beta;gamma;delta;".repeat(250);
+    let r = Rope::from_str_with_split(text.as_str(), |rem, lo, hi| {
+        rem[..hi].rfind(';').map(|i| i + 1).filter(|&cut| cut >= lo)
+    });
+    r.assert_invariants();
+    assert_eq!(r.to_string(), text);
+
+    // All chunks except possibly the final tail end with ';'.
+    let chunks: Vec<&str> = r.chunks().collect();
+    assert!(chunks.len() > 3);
+    for chunk in &chunks[..chunks.len() - 1] {
+        assert!(chunk.ends_with(';'), "chunk did not split on ';': {:?}", chunk);
+    }
+
+    // Out-of-bounds / mid-UTF-8 / mid-CRLF suggestions are safely clamped.
+    let tricky = "你好世界\r\n".repeat(400);
+    let r2 = Rope::from_str_with_split(tricky.as_str(), |_, _, hi| Some(hi + 999));
+    r2.assert_invariants();
+    assert_eq!(r2.to_string(), tricky);
+
+    let r3 = Rope::from_str_with_policy(tricky.as_str(), rope::SplitPolicy::Midpoint);
+    r3.assert_invariants();
+    assert_eq!(r3.to_string(), tricky);
 }

@@ -3,18 +3,29 @@
 use std::sync::Arc;
 
 use crate::metrics::{
-    Metrics, ends_with_cr, safe_split_point, starts_with_lf, str_byte_to_char, str_byte_to_line,
-    str_char_to_byte, str_char_to_line, str_get_char, str_line_to_byte, str_line_to_char,
+    Metrics, clamp_custom_split, ends_with_cr, line_aware_split_point, starts_with_lf,
+    str_byte_to_char, str_byte_to_line, str_char_to_byte, str_char_to_line, str_get_char,
+    str_line_to_byte, str_line_to_char,
 };
 
 /// Minimum byte length of a non-root leaf chunk.
-pub(crate) const MIN_LEAF_BYTES: usize = 500;
+pub(crate) const MIN_LEAF_BYTES: usize = 384;
 /// Maximum byte length of any leaf chunk.
 pub(crate) const MAX_LEAF_BYTES: usize = 1024;
 /// Target byte length used during bulk construction.
 pub(crate) const TARGET_LEAF_BYTES: usize = 768;
 /// Maximum text length handled by the single-leaf in-place insert fast path.
 const SMALL_INSERT_MAX_BYTES: usize = 512;
+
+/// Computes the legal `[lo, hi]` split window for a leaf buffer of length `len`
+/// (`len > MAX_LEAF_BYTES`) that preserves `MIN_LEAF_BYTES..=MAX_LEAF_BYTES`
+/// on both halves.
+#[inline]
+fn leaf_split_window(len: usize) -> (usize, usize) {
+    let lo = MIN_LEAF_BYTES.max(len.saturating_sub(MAX_LEAF_BYTES));
+    let hi = MAX_LEAF_BYTES.min(len.saturating_sub(MIN_LEAF_BYTES));
+    (lo, hi)
+}
 
 /// Minimum number of children for a non-root internal node.
 pub(crate) const MIN_CHILDREN: usize = 4;
@@ -77,8 +88,39 @@ impl Tree {
         }
     }
 
-    /// Builds a balanced B-tree bottom-up in `O(n)` time from `s`.
+    /// Builds a balanced B-tree bottom-up in `O(n)` time from `s`, preferring
+    /// line-break boundaries so lines remain contiguous in single leaf chunks.
     pub(crate) fn from_str(s: &str) -> Tree {
+        Tree::from_str_with_split(s, |chunk, lo, hi| {
+            let target = if chunk.len() <= MAX_LEAF_BYTES + MIN_LEAF_BYTES {
+                chunk.len() / 2
+            } else {
+                TARGET_LEAF_BYTES
+            };
+            Some(line_aware_split_point(chunk, lo, hi, target))
+        })
+    }
+
+    /// Builds a balanced B-tree bottom-up in `O(n)` time from `s` using
+    /// midpoint splits (without scanning for line breaks).
+    pub(crate) fn from_str_midpoint(s: &str) -> Tree {
+        Tree::from_str_with_split(s, |chunk, lo, hi| {
+            let target = if chunk.len() <= MAX_LEAF_BYTES + MIN_LEAF_BYTES {
+                chunk.len() / 2
+            } else {
+                TARGET_LEAF_BYTES
+            };
+            Some(clamp_custom_split(chunk, lo, hi, target))
+        })
+    }
+
+    /// Builds a balanced B-tree bottom-up in `O(n)` time from `s`, consulting
+    /// `choose(remaining, lo, hi)` for each leaf split point within the legal
+    /// `[lo..=hi]` window.
+    pub(crate) fn from_str_with_split<F: FnMut(&str, usize, usize) -> Option<usize>>(
+        s: &str,
+        mut choose: F,
+    ) -> Tree {
         if s.len() <= MAX_LEAF_BYTES {
             return Tree::from_single_leaf(String::from(s));
         }
@@ -89,12 +131,16 @@ impl Tree {
             Vec::with_capacity(s.len() / TARGET_LEAF_BYTES + 2);
         let mut rem = s;
         while rem.len() > MAX_LEAF_BYTES {
-            let target = if rem.len() <= MAX_LEAF_BYTES + MIN_LEAF_BYTES {
-                rem.len() / 2
+            let (lo, hi, target) = if rem.len() <= MAX_LEAF_BYTES + MIN_LEAF_BYTES {
+                let (w_lo, w_hi) = leaf_split_window(rem.len());
+                (w_lo, w_hi, rem.len() / 2)
             } else {
-                TARGET_LEAF_BYTES
+                (MIN_LEAF_BYTES, MAX_LEAF_BYTES, TARGET_LEAF_BYTES)
             };
-            let cut = safe_split_point(rem, target);
+            let cut = match choose(rem, lo, hi) {
+                Some(desired) => clamp_custom_split(rem, lo, hi, desired),
+                None => line_aware_split_point(rem, lo, hi, target),
+            };
             let piece = &rem[..cut];
             level.push((
                 Arc::new(Node::Leaf(String::from(piece))),
@@ -315,7 +361,8 @@ impl Tree {
             if total_bytes <= MAX_LEAF_BYTES {
                 return Tree::from_single_leaf(combined);
             }
-            let cut = safe_split_point(combined.as_str(), total_bytes / 2);
+            let (lo, hi) = leaf_split_window(total_bytes);
+            let cut = line_aware_split_point(combined.as_str(), lo, hi, total_bytes / 2);
             let left_str = String::from(&combined.as_str()[..cut]);
             let right_str = String::from(&combined.as_str()[cut..]);
             let lm = Metrics::of_str(left_str.as_str());
@@ -608,7 +655,8 @@ fn insert_small_node(
             if s.len() <= MAX_LEAF_BYTES {
                 return (Metrics::of_str(s.as_str()), local_byte, None);
             }
-            let cut = safe_split_point(s.as_str(), s.len() / 2);
+            let (lo, hi) = leaf_split_window(s.len());
+            let cut = line_aware_split_point(s.as_str(), lo, hi, s.len() / 2);
             let right_str = String::from(&s.as_str()[cut..]);
             s.truncate(cut);
             let left_m = Metrics::of_str(s.as_str());
@@ -750,7 +798,8 @@ fn rebalance_child_leaf(internal: &mut InternalNode, idx: usize) {
             Node::Leaf(s) => combined.push_str(s.as_str()),
             Node::Internal(_) => unreachable!(),
         }
-        let cut = safe_split_point(combined.as_str(), combined_bytes / 2);
+        let (lo, hi) = leaf_split_window(combined_bytes);
+        let cut = line_aware_split_point(combined.as_str(), lo, hi, combined_bytes / 2);
         let left_str = String::from(&combined.as_str()[..cut]);
         let right_str = String::from(&combined.as_str()[cut..]);
         let lm = Metrics::of_str(left_str.as_str());
