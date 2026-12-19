@@ -1,0 +1,788 @@
+use rope::{Rope, RopeSlice};
+
+// ---------------------------------------------------------------------------
+// Independent reference implementation over &str for differential testing
+// ---------------------------------------------------------------------------
+
+fn ref_len_chars(s: &str) -> usize {
+    s.chars().count()
+}
+
+fn ref_line_starts(s: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\n' {
+            starts.push(i + 1);
+            i += 1;
+        } else if b[i] == b'\r' {
+            if i + 1 < b.len() && b[i + 1] == b'\n' {
+                starts.push(i + 2);
+                i += 2;
+            } else {
+                starts.push(i + 1);
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    starts
+}
+
+fn ref_len_lines(s: &str) -> usize {
+    ref_line_starts(s).len()
+}
+
+fn ref_byte_to_char(s: &str, byte_idx: usize) -> usize {
+    let mut count = 0;
+    for (idx, _) in s.char_indices() {
+        if idx == byte_idx {
+            return count;
+        }
+        if idx > byte_idx {
+            return count - 1;
+        }
+        count += 1;
+    }
+    if byte_idx < s.len() && !s.is_char_boundary(byte_idx) {
+        count - 1
+    } else {
+        count
+    }
+}
+
+fn ref_char_to_byte(s: &str, char_idx: usize) -> usize {
+    let mut seen = 0;
+    for (idx, _) in s.char_indices() {
+        if seen == char_idx {
+            return idx;
+        }
+        seen += 1;
+    }
+    s.len()
+}
+
+fn ref_byte_to_line(s: &str, byte_idx: usize) -> usize {
+    let starts = ref_line_starts(s);
+    let mut line = 0;
+    for (idx, &start) in starts.iter().enumerate() {
+        if start <= byte_idx {
+            line = idx;
+        } else {
+            break;
+        }
+    }
+    line
+}
+
+fn ref_line_to_byte(s: &str, line_idx: usize) -> usize {
+    let starts = ref_line_starts(s);
+    if line_idx >= starts.len() {
+        s.len()
+    } else {
+        starts[line_idx]
+    }
+}
+
+fn ref_line_str(s: &str, line_idx: usize) -> &str {
+    let start = ref_line_to_byte(s, line_idx);
+    let end = ref_line_to_byte(s, line_idx + 1);
+    &s[start..end]
+}
+
+fn ref_insert_char_str(s: &mut String, char_idx: usize, text: &str) {
+    let b = ref_char_to_byte(s.as_str(), char_idx);
+    let mut out = String::with_capacity(s.len() + text.len());
+    out.push_str(&s.as_str()[..b]);
+    out.push_str(text);
+    out.push_str(&s.as_str()[b..]);
+    *s = out;
+}
+
+fn ref_remove_char_range(s: &mut String, start_char: usize, end_char: usize) {
+    let sb = ref_char_to_byte(s.as_str(), start_char);
+    let eb = ref_char_to_byte(s.as_str(), end_char);
+    let mut out = String::with_capacity(sb + (s.len() - eb));
+    out.push_str(&s.as_str()[..sb]);
+    out.push_str(&s.as_str()[eb..]);
+    *s = out;
+}
+
+fn assert_rope_matches_str_exhaustive(r: &Rope, expected: &str) {
+    r.assert_invariants();
+    assert_eq!(r.len_bytes(), expected.len());
+    assert_eq!(r.len_chars(), ref_len_chars(expected));
+    assert_eq!(r.len_lines(), ref_len_lines(expected));
+    assert_eq!(r.is_empty(), expected.is_empty());
+    assert_eq!(*r, expected);
+    assert_eq!(r.to_string(), expected);
+
+    // Every byte index
+    for b in 0..=expected.len() {
+        assert_eq!(r.byte_to_char(b), ref_byte_to_char(expected, b));
+        assert_eq!(r.byte_to_line(b), ref_byte_to_line(expected, b));
+        if b < expected.len() {
+            assert_eq!(r.byte(b), expected.as_bytes()[b]);
+            assert_eq!(r.get_byte(b), Some(expected.as_bytes()[b]));
+        }
+        let (chunk, cb, cc, cl) = r.chunk_at_byte(b);
+        assert_eq!(cc, r.byte_to_char(cb));
+        assert_eq!(cl, r.byte_to_line(cb));
+        if expected.is_empty() {
+            assert_eq!(chunk, "");
+            assert_eq!(cb, 0);
+        } else if b < expected.len() {
+            assert!(cb <= b && b < cb + chunk.len());
+            assert_eq!(chunk.as_bytes()[b - cb], expected.as_bytes()[b]);
+        } else {
+            assert_eq!(cb + chunk.len(), expected.len());
+        }
+    }
+
+    // Every char index
+    let total_chars = ref_len_chars(expected);
+    for c in 0..=total_chars {
+        let b = ref_char_to_byte(expected, c);
+        assert_eq!(r.char_to_byte(c), b);
+        assert_eq!(r.char_to_line(c), ref_byte_to_line(expected, b));
+        if c < total_chars {
+            let expected_ch = expected[b..].chars().next().unwrap();
+            assert_eq!(r.char(c), expected_ch);
+            assert_eq!(r.get_char(c), Some(expected_ch));
+        }
+    }
+
+    // Every line index
+    let total_lines = ref_len_lines(expected);
+    for l in 0..=total_lines {
+        let lb = ref_line_to_byte(expected, l);
+        assert_eq!(r.line_to_byte(l), lb);
+        assert_eq!(r.line_to_char(l), ref_byte_to_char(expected, lb));
+        if l < total_lines {
+            let line = r.line(l);
+            assert_eq!(line, ref_line_str(expected, l));
+        }
+    }
+
+    // Iterators
+    let lines_vec: Vec<String> = r.lines().map(|l| l.to_string()).collect();
+    assert_eq!(lines_vec.len(), total_lines);
+    for l in 0..total_lines {
+        assert_eq!(lines_vec[l].as_str(), ref_line_str(expected, l));
+    }
+    let chars_str: String = r.chars().collect();
+    assert_eq!(chars_str, expected);
+    let bytes_vec: Vec<u8> = r.bytes().collect();
+    assert_eq!(bytes_vec.as_slice(), expected.as_bytes());
+}
+
+fn assert_slice_matches_str(slice: RopeSlice<'_>, expected: &str) {
+    assert_eq!(slice.len_bytes(), expected.len());
+    assert_eq!(slice.len_chars(), ref_len_chars(expected));
+    assert_eq!(slice.len_lines(), ref_len_lines(expected));
+    assert_eq!(slice.is_empty(), expected.is_empty());
+    assert_eq!(slice, expected);
+    assert_eq!(slice.to_string(), expected);
+
+    let total_lines = ref_len_lines(expected);
+    let iter_lines: Vec<String> = slice.lines().map(|l| l.to_string()).collect();
+    assert_eq!(iter_lines.len(), total_lines);
+    for l in 0..total_lines {
+        assert_eq!(slice.line(l), ref_line_str(expected, l));
+        assert_eq!(iter_lines[l].as_str(), ref_line_str(expected, l));
+        let lb = ref_line_to_byte(expected, l);
+        assert_eq!(slice.line_to_byte(l), lb);
+        assert_eq!(slice.line_to_char(l), ref_byte_to_char(expected, lb));
+    }
+    assert_eq!(slice.line_to_byte(total_lines), expected.len());
+    assert_eq!(slice.line_to_char(total_lines), ref_len_chars(expected));
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic xorshift64 PRNG
+// ---------------------------------------------------------------------------
+
+struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+
+    fn gen_range(&mut self, max: usize) -> usize {
+        if max == 0 {
+            0
+        } else {
+            (self.next_u64() as usize) % max
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit & Integration Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_empty_rope() {
+    let r = Rope::new();
+    assert_rope_matches_str_exhaustive(&r, "");
+    assert_eq!(Rope::default(), r);
+    assert_eq!(Rope::from_str(""), r);
+    assert_eq!(r.chunks().count(), 0);
+    assert_eq!(r.get_byte(0), None);
+    assert_eq!(r.get_char(0), None);
+    assert_eq!(r.get_line(0), Some(r.as_slice()));
+    assert_eq!(r.get_line(1), None);
+    assert_eq!(r.try_byte_to_char(1), None);
+    assert_eq!(r.try_char_to_byte(1), None);
+    assert_eq!(r.try_byte_to_line(1), None);
+    assert_eq!(r.try_char_to_line(1), None);
+    assert_eq!(r.try_line_to_byte(2), None);
+    assert_eq!(r.try_line_to_char(2), None);
+    assert_eq!(r.chunk_at_char(0), ("", 0, 0, 0));
+    assert_eq!(r.chunk_at_line(0), ("", 0, 0, 0));
+    assert_eq!(r.chunk_at_line(1), ("", 0, 0, 0));
+}
+
+#[test]
+fn test_line_endings_single_chunk() {
+    let cases = [
+        "abc",
+        "a\nb",
+        "a\n",
+        "\n",
+        "a\r\nb",
+        "a\r\n",
+        "\r\n",
+        "a\rb",
+        "a\r",
+        "\r",
+        "\r\r\n\n\r",
+        "line1\r\nline2\nline3\rline4\r\n",
+        "\n\n\n",
+        "\r\n\r\n",
+    ];
+    for case in cases.iter() {
+        let r = Rope::from_str(*case);
+        assert_rope_matches_str_exhaustive(&r, *case);
+    }
+}
+
+#[test]
+fn test_multibyte_utf8() {
+    let sample = "你好世界🦀🚀🔥café naïve résumé\r\n日本語テスト\n🎉\rαβγδεζηθ";
+    let mut big = String::new();
+    for _ in 0..80 {
+        big.push_str(sample);
+    }
+    let r = Rope::from_str(big.as_str());
+    r.assert_invariants();
+    assert_eq!(r, big);
+    assert_eq!(r.len_bytes(), big.len());
+    assert_eq!(r.len_chars(), ref_len_chars(big.as_str()));
+    assert_eq!(r.len_lines(), ref_len_lines(big.as_str()));
+
+    // Check interior UTF-8 continuation bytes in byte_to_char & get_byte_slice.
+    let small = Rope::from_str("aé🦀b");
+    assert_rope_matches_str_exhaustive(&small, "aé🦀b");
+    // 'a' = [0], 'é' = [1, 2], '🦀' = [3, 4, 5, 6], 'b' = [7]
+    assert_eq!(small.byte_to_char(0), 0);
+    assert_eq!(small.byte_to_char(1), 1);
+    assert_eq!(small.byte_to_char(2), 1);
+    assert_eq!(small.byte_to_char(3), 2);
+    assert_eq!(small.byte_to_char(4), 2);
+    assert_eq!(small.byte_to_char(5), 2);
+    assert_eq!(small.byte_to_char(6), 2);
+    assert_eq!(small.byte_to_char(7), 3);
+    assert_eq!(small.byte_to_char(8), 4);
+    assert!(small.get_byte_slice(0, 2).is_none());
+    assert!(small.get_byte_slice(2, 3).is_none());
+    assert!(small.get_byte_slice(3, 5).is_none());
+    assert_eq!(small.get_byte_slice(1, 7).unwrap(), "é🦀");
+
+    // insert_char with 4-byte emoji
+    let mut r2 = small.clone();
+    r2.insert_char(2, '🌟');
+    assert_eq!(r2, "aé🌟🦀b");
+    r2.assert_invariants();
+}
+
+#[test]
+fn test_crlf_across_chunk_boundaries() {
+    // 1. Bulk construction with CRLF right near every possible split point.
+    for prefix_len in 500..1040 {
+        let mut s = String::with_capacity(prefix_len + 1200);
+        for _ in 0..prefix_len {
+            s.push('a');
+        }
+        s.push_str("\r\n");
+        for _ in 0..1100 {
+            s.push('b');
+        }
+        let r = Rope::from_str(s.as_str());
+        r.assert_invariants();
+        assert_eq!(r.len_lines(), 2);
+        assert_eq!(r.line(0).len_bytes(), prefix_len + 2);
+        assert_eq!(r.line(1).len_bytes(), 1100);
+    }
+
+    // 2. Construct two chunks where chunk 0 ends with '\r', then insert '\n'
+    //    at the exact chunk boundary!
+    let mut s = String::new();
+    for _ in 0..767 {
+        s.push('x');
+    }
+    s.push('\r');
+    for _ in 0..800 {
+        s.push('y');
+    }
+    let mut r = Rope::from_str(s.as_str());
+    r.assert_invariants();
+    assert_eq!(r.len_lines(), 2);
+    let mut expected = s;
+
+    // Insert '\n' right after '\r' (at char 768) -> '\r' + '\n' merges into 1 line break!
+    r.insert(768, "\n");
+    ref_insert_char_str(&mut expected, 768, "\n");
+    r.assert_invariants();
+    assert_eq!(r, expected);
+    assert_eq!(r.len_lines(), 2);
+
+    // 3. Remove characters separating '\r' and '\n' across a chunk boundary.
+    let mut s2 = String::new();
+    for _ in 0..766 {
+        s2.push('a');
+    }
+    s2.push('\r');
+    s2.push_str("ZZZ\n");
+    for _ in 0..800 {
+        s2.push('b');
+    }
+    let mut r2 = Rope::from_str(s2.as_str());
+    let mut exp2 = s2;
+    assert_eq!(r2.len_lines(), 3);
+    r2.remove(767, 770);
+    ref_remove_char_range(&mut exp2, 767, 770);
+    r2.assert_invariants();
+    assert_eq!(r2, exp2);
+    assert_eq!(r2.len_lines(), 2);
+
+    // 4. Split right between '\r' and '\n' and append back together.
+    let cr_idx = exp2.find('\r').unwrap();
+    let mut left = r2.clone();
+    let right = left.split_off(cr_idx + 1);
+    left.assert_invariants();
+    right.assert_invariants();
+    assert_eq!(left.len_lines(), 2); // ends with '\r'
+    assert_eq!(right.len_lines(), 2); // starts with '\n'
+    left.append(right);
+    left.assert_invariants();
+    assert_eq!(left, exp2);
+    assert_eq!(left.len_lines(), 2);
+
+    // 5. Append a small rope starting with '\n' onto a multi-chunk rope ending with '\r'.
+    let mut big_cr = String::new();
+    for _ in 0..3000 {
+        big_cr.push('k');
+    }
+    big_cr.push('\r');
+    let mut r3 = Rope::from_str(big_cr.as_str());
+    r3.append(Rope::from_str("\ntail"));
+    r3.assert_invariants();
+    assert_eq!(r3.len_lines(), 2);
+
+    // 6. Append a multi-chunk rope starting with '\n' onto a multi-chunk rope ending with '\r'.
+    let mut r4 = Rope::from_str(big_cr.as_str());
+    let mut big_lf = String::from("\n");
+    for _ in 0..3000 {
+        big_lf.push('m');
+    }
+    r4.append(Rope::from_str(big_lf.as_str()));
+    r4.assert_invariants();
+    assert_eq!(r4.len_lines(), 2);
+}
+
+#[test]
+fn test_rope_slice_crlf_split_and_multichunk() {
+    // Build a multi-chunk rope with CRLF throughout.
+    let mut text = String::new();
+    for i in 0..200 {
+        let _ = std::fmt::write(&mut text, format_args!("line {:04} hello world!\r\n", i));
+    }
+    let r = Rope::from_str(text.as_str());
+    r.assert_invariants();
+
+    // Slice starting right between '\r' and '\n' and ending right between '\r' and '\n',
+    // spanning multiple chunks!
+    let first_cr = text.find('\r').unwrap();
+    let last_cr = text.rfind('\r').unwrap();
+    let start_b = first_cr + 1; // points to '\n'
+    let end_b = last_cr + 1; // ends right after '\r'
+    let slice = r.byte_slice(start_b, end_b);
+    assert!(slice.as_str().is_none()); // multi-chunk!
+    assert_slice_matches_str(slice, &text.as_str()[start_b..end_b]);
+
+    // Sub-slice inside that multi-chunk slice (single-chunk fast path)
+    let sub = slice.line(0);
+    assert_eq!(sub, "\n");
+    assert_eq!(sub.as_str(), Some("\n"));
+
+    let sub2 = slice.line(1);
+    assert_eq!(sub2, "line 0001 hello world!\r\n");
+    assert!(sub2.as_str().is_some());
+
+    // Last two lines of slice: line ending in standalone '\r', then empty trailing line.
+    let last_idx = slice.len_lines() - 1;
+    assert_eq!(slice.line(last_idx), "");
+    assert_eq!(slice.line(last_idx - 1), "line 0199 hello world!\r");
+
+    // Check slice.chunk_at_byte
+    let (ch0, cb0, cc0, cl0) = slice.chunk_at_byte(0);
+    assert_eq!(cb0, 0);
+    assert_eq!(cc0, 0);
+    assert_eq!(cl0, 0);
+    assert!(ch0.starts_with('\n'));
+
+    // Write slice to Vec<u8>
+    let mut buf: Vec<u8> = Vec::new();
+    slice.write_to(&mut buf).unwrap();
+    assert_eq!(buf.as_slice(), text.as_str()[start_b..end_b].as_bytes());
+}
+
+#[test]
+fn test_multilevel_btree_and_cow_snapshots() {
+    // 100KB+ text -> height >= 3 B-tree
+    let mut text = String::with_capacity(120_000);
+    for i in 0..3000 {
+        let _ = std::fmt::write(
+            &mut text,
+            format_args!(
+                "row {:05}: The quick brown fox jumps over the lazy dog.\n",
+                i
+            ),
+        );
+    }
+    let mut r = Rope::from_str(text.as_str());
+    r.assert_invariants();
+    assert_eq!(r.len_lines(), 3001);
+
+    // O(1) clone shares root allocation.
+    let mut snapshots: Vec<(Rope, String)> = Vec::new();
+    let initial_snap = r.clone();
+    assert!(r.ptr_eq(&initial_snap));
+    snapshots.push((initial_snap, text.clone()));
+
+    let mut rng = Rng::new(0x1234_5678_9ABC_DEF0);
+    for step in 0..40 {
+        let len_c = r.len_chars();
+        if step % 2 == 0 {
+            let pos = rng.gen_range(len_c + 1);
+            let ins = format!("[edit-{} 🦀\r\n]", step);
+            r.insert(pos, ins.as_str());
+            ref_insert_char_str(&mut text, pos, ins.as_str());
+        } else if len_c > 20 {
+            let a = rng.gen_range(len_c - 10);
+            let b = a + 1 + rng.gen_range(std::cmp::min(2000, len_c - a));
+            r.remove(a, b);
+            ref_remove_char_range(&mut text, a, b);
+        }
+        r.assert_invariants();
+        assert_eq!(r, text);
+        snapshots.push((r.clone(), text.clone()));
+    }
+
+    // Every single historical COW snapshot must remain completely isolated & intact!
+    assert!(!r.ptr_eq(&snapshots[0].0));
+    for (snap_rope, snap_str) in snapshots.iter() {
+        snap_rope.assert_invariants();
+        assert_eq!(*snap_rope, *snap_str);
+    }
+
+    // Test shrinking a multi-level rope all the way back down to empty.
+    while r.len_chars() > 500 {
+        let remove_n = std::cmp::min(1500, r.len_chars() / 2);
+        r.remove(100, 100 + remove_n);
+        ref_remove_char_range(&mut text, 100, 100 + remove_n);
+        r.assert_invariants();
+        assert_eq!(r, text);
+    }
+    r.clear();
+    assert!(r.is_empty());
+    r.assert_invariants();
+}
+
+#[test]
+fn test_append_different_heights_and_traits() {
+    let small = Rope::from_str("short");
+    let med = Rope::from_str("m".repeat(5000).as_str());
+    let large = Rope::from_str("L".repeat(80_000).as_str());
+
+    // h0 + h3
+    let mut a = small.clone();
+    a.append(large.clone());
+    a.assert_invariants();
+    assert_eq!(a.len_bytes(), 80_005);
+
+    // h3 + h0
+    let mut b = large.clone();
+    b.append(small.clone());
+    b.assert_invariants();
+    assert_eq!(b.len_bytes(), 80_005);
+
+    // h2 + h3
+    let mut c = med.clone();
+    c.append(large.clone());
+    c.assert_invariants();
+    assert_eq!(c.len_bytes(), 85_000);
+
+    // h3 + h2
+    let mut d = large.clone();
+    d.append(med.clone());
+    d.assert_invariants();
+    assert_eq!(d.len_bytes(), 85_000);
+
+    // Display, Debug, From, write_to
+    let r = Rope::from(String::from("hello\nworld"));
+    assert_eq!(format!("{}", r), "hello\nworld");
+    assert_eq!(format!("{:?}", r), "\"hello\\nworld\"");
+    let mut out: Vec<u8> = Vec::new();
+    r.write_to(&mut out).unwrap();
+    assert_eq!(out.as_slice(), b"hello\nworld");
+    let owned: String = String::from(r.clone());
+    assert_eq!(owned, "hello\nworld");
+    assert_eq!(r, owned);
+    assert_eq!(owned, r);
+    assert_eq!("hello\nworld", r);
+}
+
+#[test]
+fn test_randomized_property_against_string() {
+    let snippets = [
+        "a",
+        "hello ",
+        "\n",
+        "\r",
+        "\r\n",
+        "\r\n\r\n",
+        "你好",
+        "🦀🚀",
+        "café\r\n",
+        "line1\nline2\rline3\r\n",
+        "0123456789abcdef0123456789abcdef",
+    ];
+    let big_block = "The quick brown fox jumps over 🦊 the lazy dog.\r\n".repeat(40);
+
+    let mut rng = Rng::new(0xDEAD_BEEF_CAFE_BABEu64);
+    let mut r = Rope::new();
+    let mut s = String::new();
+    let mut saved: Vec<(Rope, String)> = Vec::new();
+
+    for iter in 0..2500 {
+        let op = rng.gen_range(100);
+        let cur_chars = ref_len_chars(s.as_str());
+
+        if op < 38 || cur_chars == 0 {
+            // Insert small or occasional large text
+            let pos = rng.gen_range(cur_chars + 1);
+            if op == 0 && s.len() < 30_000 {
+                r.insert(pos, big_block.as_str());
+                ref_insert_char_str(&mut s, pos, big_block.as_str());
+            } else if op == 1 {
+                let chars = ['x', '\n', '\r', 'é', '中', '🦀'];
+                let ch = chars[rng.gen_range(chars.len())];
+                r.insert_char(pos, ch);
+                let mut tmp = String::new();
+                tmp.push(ch);
+                ref_insert_char_str(&mut s, pos, tmp.as_str());
+            } else {
+                let piece = snippets[rng.gen_range(snippets.len())];
+                r.insert(pos, piece);
+                ref_insert_char_str(&mut s, pos, piece);
+            }
+        } else if op < 76 {
+            // Remove small or large range
+            let a = rng.gen_range(cur_chars);
+            let max_span = cur_chars - a;
+            let span = if op < 65 {
+                1 + rng.gen_range(std::cmp::min(max_span, 32))
+            } else {
+                1 + rng.gen_range(std::cmp::min(max_span, 2000))
+            };
+            let b = a + span;
+            r.remove(a, b);
+            ref_remove_char_range(&mut s, a, b);
+        } else if op < 92 {
+            // split_off + append (sometimes swapping order!)
+            let mid = rng.gen_range(cur_chars + 1);
+            let right_r = r.split_off(mid);
+            let mid_b = ref_char_to_byte(s.as_str(), mid);
+            let right_s = String::from(&s.as_str()[mid_b..]);
+            s.truncate(mid_b);
+            r.assert_invariants();
+            right_r.assert_invariants();
+            if op % 2 == 0 {
+                r.append(right_r);
+                s.push_str(right_s.as_str());
+            } else {
+                let mut swapped_r = right_r;
+                swapped_r.append(r);
+                r = swapped_r;
+                let mut swapped_s = right_s;
+                swapped_s.push_str(s.as_str());
+                s = swapped_s;
+            }
+        } else if op < 97 {
+            // Save a COW snapshot for later verification
+            if saved.len() < 25 {
+                saved.push((r.clone(), s.clone()));
+            }
+        } else if s.len() > 25_000 {
+            r.clear();
+            s.clear();
+        } else {
+            r = Rope::from_str(s.as_str());
+        }
+
+        // Assert invariants & core lengths every single step!
+        r.assert_invariants();
+        assert_eq!(r.len_bytes(), s.len(), "iter {}", iter);
+        let expected_chars = ref_len_chars(s.as_str());
+        assert_eq!(r.len_chars(), expected_chars, "iter {}", iter);
+        let expected_lines = ref_len_lines(s.as_str());
+        assert_eq!(r.len_lines(), expected_lines, "iter {}", iter);
+        assert_eq!(r, s, "iter {}", iter);
+
+        // Spot-check random conversions, slicing, lines, and chunk lookups
+        if iter % 5 == 0 {
+            for _ in 0..4 {
+                let b = rng.gen_range(s.len() + 1);
+                assert_eq!(r.byte_to_char(b), ref_byte_to_char(s.as_str(), b));
+                assert_eq!(r.byte_to_line(b), ref_byte_to_line(s.as_str(), b));
+                if b < s.len() {
+                    assert_eq!(r.byte(b), s.as_bytes()[b]);
+                }
+                let (ch, cb, cc, cl) = r.chunk_at_byte(b);
+                assert_eq!(cc, r.byte_to_char(cb));
+                assert_eq!(cl, r.byte_to_line(cb));
+                assert!(s.is_empty() || b == s.len() || (cb <= b && b < cb + ch.len()));
+
+                let c = rng.gen_range(expected_chars + 1);
+                let cb_ref = ref_char_to_byte(s.as_str(), c);
+                assert_eq!(r.char_to_byte(c), cb_ref);
+                assert_eq!(r.char_to_line(c), ref_byte_to_line(s.as_str(), cb_ref));
+                if c < expected_chars {
+                    let ch_ref = s.as_str()[cb_ref..].chars().next().unwrap();
+                    assert_eq!(r.char(c), ch_ref);
+                }
+
+                let l = rng.gen_range(expected_lines + 1);
+                let lb_ref = ref_line_to_byte(s.as_str(), l);
+                assert_eq!(r.line_to_byte(l), lb_ref);
+                assert_eq!(r.line_to_char(l), ref_byte_to_char(s.as_str(), lb_ref));
+                if l < expected_lines {
+                    assert_eq!(r.line(l), ref_line_str(s.as_str(), l));
+                }
+            }
+
+            // Random RopeSlice check
+            if expected_chars > 0 {
+                let c1 = rng.gen_range(expected_chars + 1);
+                let c2 = rng.gen_range(expected_chars + 1);
+                let (lo, hi) = if c1 <= c2 { (c1, c2) } else { (c2, c1) };
+                let sl = r.slice(lo, hi);
+                let b_lo = ref_char_to_byte(s.as_str(), lo);
+                let b_hi = ref_char_to_byte(s.as_str(), hi);
+                assert_slice_matches_str(sl, &s.as_str()[b_lo..b_hi]);
+            }
+        }
+    }
+
+    // Verify all COW snapshots survived all 2500 subsequent mutations untouched
+    for (snap_r, snap_s) in saved.iter() {
+        snap_r.assert_invariants();
+        assert_eq!(*snap_r, *snap_s);
+    }
+}
+
+#[test]
+fn test_rope_slice_full_api_and_chunk_lookups() {
+    let mut text = String::new();
+    for i in 0..120 {
+        let _ = std::fmt::write(&mut text, format_args!("L{:03} café 🦀 end\r\n", i));
+    }
+    let r = Rope::from_str(text.as_str());
+    r.assert_invariants();
+
+    // Verify chunk_at_char and chunk_at_line across entire multi-chunk rope
+    for c in (0..=r.len_chars()).step_by(37) {
+        let (ch, cb, cc, cl) = r.chunk_at_char(c);
+        assert_eq!(cb, r.char_to_byte(cc));
+        assert_eq!(cl, r.char_to_line(cc));
+        if c < r.len_chars() {
+            let chunk_chars = ref_len_chars(ch);
+            assert!(cc <= c && c < cc + chunk_chars);
+        } else {
+            assert_eq!(cb + ch.len(), r.len_bytes());
+        }
+    }
+    for l in 0..=r.len_lines() {
+        let (ch, cb, cc, cl) = r.chunk_at_line(l);
+        assert_eq!(cc, r.byte_to_char(cb));
+        assert_eq!(cl, r.byte_to_line(cb));
+        let lb = r.line_to_byte(l);
+        if lb < r.len_bytes() {
+            assert!(cb <= lb && lb < cb + ch.len());
+        } else {
+            assert_eq!(cb + ch.len(), r.len_bytes());
+        }
+    }
+
+    // Multi-chunk RopeSlice conversions, nested slicing, iterators, and equality
+    let sl = r.slice(15, r.len_chars() - 12);
+    assert!(sl.as_str().is_none());
+    let expected = &text.as_str()[r.char_to_byte(15)..r.char_to_byte(r.len_chars() - 12)];
+    assert_slice_matches_str(sl, expected);
+
+    // Nested char slice + byte slice
+    let nested = sl.slice(5, sl.len_chars() - 5);
+    let nested_exp = &expected[ref_char_to_byte(expected, 5)..ref_char_to_byte(expected, ref_len_chars(expected) - 5)];
+    assert_slice_matches_str(nested, nested_exp);
+    assert_eq!(nested, nested.to_rope());
+    assert_eq!(nested.to_rope(), nested);
+    assert_eq!(format!("{}", nested), nested_exp);
+    assert_eq!(format!("{:?}", nested), format!("{:?}", nested_exp));
+
+    // Check every conversion method on multi-chunk RopeSlice
+    for i in (0..=nested.len_bytes()).step_by(41) {
+        assert_eq!(nested.byte_to_char(i), ref_byte_to_char(nested_exp, i));
+        assert_eq!(nested.byte_to_line(i), ref_byte_to_line(nested_exp, i));
+        if i < nested.len_bytes() {
+            assert_eq!(nested.byte(i), nested_exp.as_bytes()[i]);
+        }
+    }
+    for c in (0..=nested.len_chars()).step_by(29) {
+        let b = ref_char_to_byte(nested_exp, c);
+        assert_eq!(nested.char_to_byte(c), b);
+        assert_eq!(nested.char_to_line(c), ref_byte_to_line(nested_exp, b));
+        if c < nested.len_chars() {
+            assert_eq!(nested.char(c), nested_exp[b..].chars().next().unwrap());
+        }
+    }
+    let collected_chars: String = nested.chars().collect();
+    assert_eq!(collected_chars, nested_exp);
+    let collected_bytes: Vec<u8> = nested.bytes().collect();
+    assert_eq!(collected_bytes.as_slice(), nested_exp.as_bytes());
+}

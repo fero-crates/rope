@@ -1,0 +1,9 @@
+[package]
+name = "rope"
+version = "0.1.0"
+description = "Zero-dependency, copy-on-write B-tree rope text buffer for Fero"
+license = "MIT"
+repository = "https://github.com/fero-crates/rope"
+authors = ["Fero Contributors"]
+categories = ["data-structures", "text-processing"]
+keywords = ["rope", "text", "buffer", "editor", "btree"]

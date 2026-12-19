@@ -1,0 +1,258 @@
+//! Text metrics (bytes, Unicode scalar values, and line breaks) and chunk-level
+//! UTF-8 / line-break utilities.
+
+/// Summary metrics for a leaf chunk or B-tree subtree.
+///
+/// `lines` counts line breaks (`\n`, `\r\n` counted as 1, and standalone `\r`
+/// counted as 1). Because the rope maintains the invariant that `\r\n` is never
+/// split across adjacent leaf chunks, all three fields are strictly additive
+/// across tree nodes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Metrics {
+    pub(crate) bytes: usize,
+    pub(crate) chars: usize,
+    pub(crate) lines: usize,
+}
+
+impl Metrics {
+    pub(crate) const ZERO: Metrics = Metrics {
+        bytes: 0,
+        chars: 0,
+        lines: 0,
+    };
+
+    /// Computes exact `(bytes, chars, lines)` metrics for a UTF-8 string slice
+    /// in a single linear pass.
+    pub(crate) fn of_str(s: &str) -> Metrics {
+        let b = s.as_bytes();
+        let len = b.len();
+        let mut chars: usize = 0;
+        let mut lines: usize = 0;
+        let mut i: usize = 0;
+        while i < len {
+            let byte = b[i];
+            if (byte & 0xC0) != 0x80 {
+                chars += 1;
+            }
+            if byte == b'\n' {
+                lines += 1;
+            } else if byte == b'\r' && (i + 1 >= len || b[i + 1] != b'\n') {
+                lines += 1;
+            }
+            i += 1;
+        }
+        Metrics {
+            bytes: len,
+            chars,
+            lines,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add(self, other: Metrics) -> Metrics {
+        Metrics {
+            bytes: self.bytes + other.bytes,
+            chars: self.chars + other.chars,
+            lines: self.lines + other.lines,
+        }
+    }
+}
+
+/// Converts a byte index in `s` (`0..=s.len()`) to the corresponding char
+/// index.
+///
+/// If `byte_idx` falls inside a multi-byte UTF-8 character, returns the char
+/// index of that character (matching `ropey`).
+pub(crate) fn str_byte_to_char(s: &str, byte_idx: usize) -> usize {
+    let b = s.as_bytes();
+    let len = b.len();
+    let mut chars: usize = 0;
+    let mut i: usize = 0;
+    while i < byte_idx {
+        if (b[i] & 0xC0) != 0x80 {
+            chars += 1;
+        }
+        i += 1;
+    }
+    if byte_idx < len && (b[byte_idx] & 0xC0) == 0x80 {
+        chars - 1
+    } else {
+        chars
+    }
+}
+
+/// Converts a char index in `s` (`0..=char_count`) to its starting byte index.
+pub(crate) fn str_char_to_byte(s: &str, char_idx: usize) -> usize {
+    let b = s.as_bytes();
+    let len = b.len();
+    let mut i: usize = 0;
+    let mut seen: usize = 0;
+    while seen < char_idx && i < len {
+        let byte = b[i];
+        if byte < 0x80 {
+            i += 1;
+        } else if byte < 0xE0 {
+            i += 2;
+        } else if byte < 0xF0 {
+            i += 3;
+        } else {
+            i += 4;
+        }
+        seen += 1;
+    }
+    i
+}
+
+/// Returns the char at `char_idx` within `s`, or `None` if out of bounds.
+pub(crate) fn str_get_char(s: &str, char_idx: usize) -> Option<char> {
+    let byte_idx = str_char_to_byte(s, char_idx);
+    if byte_idx >= s.len() {
+        return None;
+    }
+    s[byte_idx..].chars().next()
+}
+
+/// Converts a byte index in `s` (`0..=s.len()`) to its 0-based line index.
+///
+/// A line break (`\n`, `\r\n`, or standalone `\r`) belongs to the end of the
+/// line it terminates, so this counts complete line breaks ending strictly
+/// before `byte_idx`.
+pub(crate) fn str_byte_to_line(s: &str, byte_idx: usize) -> usize {
+    let b = s.as_bytes();
+    let len = b.len();
+    let mut lines: usize = 0;
+    let mut i: usize = 0;
+    while i < byte_idx {
+        let byte = b[i];
+        if byte == b'\n' {
+            lines += 1;
+        } else if byte == b'\r' && (i + 1 >= len || b[i + 1] != b'\n') {
+            lines += 1;
+        }
+        i += 1;
+    }
+    lines
+}
+
+/// Converts a char index in `s` (`0..=char_count`) to its 0-based line index.
+pub(crate) fn str_char_to_line(s: &str, char_idx: usize) -> usize {
+    let byte_idx = str_char_to_byte(s, char_idx);
+    str_byte_to_line(s, byte_idx)
+}
+
+/// Converts a 0-based line index in `s` to the starting byte index of that
+/// line.
+///
+/// If `line_idx == 0`, returns `0`. If `line_idx` exceeds the number of line
+/// breaks in `s`, returns `s.len()`.
+pub(crate) fn str_line_to_byte(s: &str, line_idx: usize) -> usize {
+    if line_idx == 0 {
+        return 0;
+    }
+    let b = s.as_bytes();
+    let len = b.len();
+    let mut lines: usize = 0;
+    let mut i: usize = 0;
+    while i < len {
+        let byte = b[i];
+        if byte == b'\n' {
+            lines += 1;
+            if lines == line_idx {
+                return i + 1;
+            }
+        } else if byte == b'\r' {
+            if i + 1 < len && b[i + 1] == b'\n' {
+                lines += 1;
+                if lines == line_idx {
+                    return i + 2;
+                }
+                i += 1;
+            } else {
+                lines += 1;
+                if lines == line_idx {
+                    return i + 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    len
+}
+
+/// Converts a 0-based line index in `s` to the starting char index of that
+/// line.
+pub(crate) fn str_line_to_char(s: &str, line_idx: usize) -> usize {
+    let byte_idx = str_line_to_byte(s, line_idx);
+    str_byte_to_char(s, byte_idx)
+}
+
+/// Finds the end byte index (exclusive) of the first line break starting at or
+/// after `from` in `s`, returning `Some(after_break)` if found or `None` if no
+/// line break exists in `s[from..]`.
+pub(crate) fn find_next_line_end(s: &str, from: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let len = b.len();
+    let mut i = from;
+    while i < len {
+        let byte = b[i];
+        if byte == b'\n' {
+            return Some(i + 1);
+        } else if byte == b'\r' {
+            if i + 1 < len && b[i + 1] == b'\n' {
+                return Some(i + 2);
+            } else {
+                return Some(i + 1);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds a byte offset near `target` in `s` that:
+/// 1. Lies strictly inside `0..s.len()` (when possible),
+/// 2. Falls on a valid UTF-8 character boundary, and
+/// 3. Does not split a `\r\n` sequence.
+pub(crate) fn safe_split_point(s: &str, target: usize) -> usize {
+    let len = s.len();
+    if len <= 1 {
+        return len;
+    }
+    let b = s.as_bytes();
+    let clamped = if target == 0 {
+        1
+    } else if target >= len {
+        len - 1
+    } else {
+        target
+    };
+    let mut cut = s.floor_char_boundary(clamped);
+    if cut == 0 {
+        cut = s.ceil_char_boundary(clamped);
+    }
+    if cut >= len {
+        cut = s.floor_char_boundary(len - 1);
+    }
+    if cut > 0 && cut < len && b[cut - 1] == b'\r' && b[cut] == b'\n' {
+        if cut + 1 < len {
+            cut += 1;
+        } else if cut > 1 {
+            cut -= 1;
+        }
+    }
+    cut
+}
+
+/// Returns `true` if `s` is non-empty and ends with `\r`.
+#[inline]
+pub(crate) fn ends_with_cr(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty() && b[b.len() - 1] == b'\r'
+}
+
+/// Returns `true` if `s` is non-empty and starts with `\n`.
+#[inline]
+pub(crate) fn starts_with_lf(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty() && b[0] == b'\n'
+}

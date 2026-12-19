@@ -1,0 +1,790 @@
+//! A zero-dependency, copy-on-write B-tree rope text buffer for Fero.
+//!
+//! [`Rope`] stores UTF-8 text in a balanced B-tree of small leaf chunks (up to
+//! 1 KiB each) connected by reference-counted (`Arc`) internal nodes. This
+//! gives:
+//!
+//! - **`O(1)` cloning** via structural sharing, with copy-on-write path copying
+//!   on mutation (ideal for undo/redo history snapshots and background
+//!   threads).
+//! - **`O(log n)` editing**: [`Rope::insert`], [`Rope::insert_char`],
+//!   [`Rope::remove`], [`Rope::append`], and [`Rope::split_off`].
+//! - **`O(log n)` index conversions** between UTF-8 byte offsets, Unicode
+//!   scalar (`char`) indices, and 0-based line numbers (`\n`, `\r\n` counted as
+//!   one break, and standalone `\r` counted as one break).
+//! - **`O(n)` bulk construction** via [`Rope::from_str`].
+//! - **Zero-copy slicing and iteration** via [`RopeSlice`], [`Chunks`],
+//!   [`Lines`], [`Chars`], and [`Bytes`].
+//!
+//! # Quick Start
+//!
+//! ```
+//! use rope::Rope;
+//!
+//! let mut text = Rope::from_str("Hello, world!\nSecond line.");
+//! assert_eq!(text.len_lines(), 2);
+//! assert_eq!(text.line(0), "Hello, world!\n");
+//! assert_eq!(text.line(1), "Second line.");
+//!
+//! // O(1) copy-on-write snapshot before editing:
+//! let snapshot = text.clone();
+//! text.insert(7, "Fero ");
+//! assert_eq!(text, "Hello, Fero world!\nSecond line.");
+//! assert_eq!(snapshot, "Hello, world!\nSecond line.");
+//! ```
+
+mod iter;
+mod metrics;
+mod slice;
+mod tree;
+
+use std::{
+    fmt::{self, Debug, Display, Formatter},
+    io,
+    sync::Arc,
+};
+
+pub use iter::{Bytes, Chars, Chunks, Lines};
+pub use slice::RopeSlice;
+use slice::chunks_eq;
+use tree::{
+    Node, Tree, node_byte_at, node_byte_to_char, node_byte_to_line, node_char_at,
+    node_char_to_byte, node_char_to_line, node_chunk_at_byte, node_chunk_at_char,
+    node_chunk_at_line, node_is_char_boundary, node_line_to_byte, node_line_to_char,
+};
+
+/// A UTF-8 text buffer backed by a copy-on-write B-tree.
+///
+/// Cloning a `Rope` is `O(1)` and shares all underlying tree nodes via `Arc`.
+/// Mutating either clone copies only the `O(log n)` path from the root to the
+/// affected leaf chunk(s).
+#[derive(Clone)]
+pub struct Rope {
+    tree: Tree,
+}
+
+impl Rope {
+    /// Creates an empty `Rope`.
+    ///
+    /// An empty rope has 0 bytes, 0 chars, and 1 (empty) line.
+    ///
+    /// ```
+    /// use rope::Rope;
+    ///
+    /// let r = Rope::new();
+    /// assert!(r.is_empty());
+    /// assert_eq!(r.len_bytes(), 0);
+    /// assert_eq!(r.len_chars(), 0);
+    /// assert_eq!(r.len_lines(), 1);
+    /// ```
+    pub fn new() -> Rope {
+        Rope {
+            tree: Tree::empty(),
+        }
+    }
+
+    /// Constructs a `Rope` from a UTF-8 string slice using `O(n)` bottom-up
+    /// bulk tree construction.
+    ///
+    /// ```
+    /// use rope::Rope;
+    ///
+    /// let r = Rope::from_str("abc\ndef");
+    /// assert_eq!(r.len_bytes(), 7);
+    /// assert_eq!(r.len_chars(), 7);
+    /// assert_eq!(r.len_lines(), 2);
+    /// ```
+    pub fn from_str(s: &str) -> Rope {
+        Rope {
+            tree: Tree::from_str(s),
+        }
+    }
+
+    /// Returns the total length of the rope in UTF-8 bytes in `O(1)` time.
+    #[inline]
+    pub fn len_bytes(&self) -> usize {
+        self.tree.metrics.bytes
+    }
+
+    /// Returns the total length of the rope in Unicode scalar values (`char`s)
+    /// in `O(1)` time.
+    #[inline]
+    pub fn len_chars(&self) -> usize {
+        self.tree.metrics.chars
+    }
+
+    /// Returns the total number of lines in the rope in `O(1)` time.
+    ///
+    /// Line breaks are `\n`, `\r\n` (counted as one break), and standalone `\r`
+    /// (counted as one break). An empty rope has 1 line (`""`); `"a\n"` has 2
+    /// lines (`"a\n"` and `""`); `"a\nb"` has 2 lines (`"a\n"` and `"b"`).
+    #[inline]
+    pub fn len_lines(&self) -> usize {
+        self.tree.metrics.lines + 1
+    }
+
+    /// Returns `true` if the rope contains zero bytes.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tree.metrics.bytes == 0
+    }
+
+    // -----------------------------------------------------------------------
+    // Editing (O(log n))
+    // -----------------------------------------------------------------------
+
+    /// Inserts `text` at Unicode scalar index `char_idx`
+    /// (`0..=self.len_chars()`).
+    ///
+    /// Panics if `char_idx > self.len_chars()`.
+    ///
+    /// ```
+    /// use rope::Rope;
+    ///
+    /// let mut r = Rope::from_str("Hello world");
+    /// r.insert(5, ",");
+    /// assert_eq!(r, "Hello, world");
+    /// ```
+    #[track_caller]
+    pub fn insert(&mut self, char_idx: usize, text: &str) {
+        if char_idx > self.len_chars() {
+            panic!(
+                "char index {} out of bounds for Rope of length {}",
+                char_idx,
+                self.len_chars()
+            );
+        }
+        self.tree.insert(char_idx, text);
+    }
+
+    /// Inserts a single Unicode scalar value `c` at `char_idx`
+    /// (`0..=self.len_chars()`).
+    ///
+    /// Panics if `char_idx > self.len_chars()`.
+    #[track_caller]
+    pub fn insert_char(&mut self, char_idx: usize, c: char) {
+        let mut buf = String::with_capacity(4);
+        buf.push(c);
+        self.insert(char_idx, buf.as_str());
+    }
+
+    /// Removes the character range `start_char..end_char`.
+    ///
+    /// Panics if `start_char > end_char` or `end_char > self.len_chars()`.
+    ///
+    /// ```
+    /// use rope::Rope;
+    ///
+    /// let mut r = Rope::from_str("Hello, Fero world!");
+    /// r.remove(7, 12);
+    /// assert_eq!(r, "Hello, world!");
+    /// ```
+    #[track_caller]
+    pub fn remove(&mut self, start_char: usize, end_char: usize) {
+        if start_char > end_char || end_char > self.len_chars() {
+            panic!(
+                "char range {}..{} out of bounds for Rope of length {}",
+                start_char,
+                end_char,
+                self.len_chars()
+            );
+        }
+        self.tree.remove(start_char, end_char);
+    }
+
+    /// Appends another `Rope` onto the end of `self` in `O(log n)` time.
+    ///
+    /// ```
+    /// use rope::Rope;
+    ///
+    /// let mut a = Rope::from_str("Hello, ");
+    /// a.append(Rope::from_str("world!"));
+    /// assert_eq!(a, "Hello, world!");
+    /// ```
+    pub fn append(&mut self, other: Rope) {
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            *self = other;
+            return;
+        }
+        let left = std::mem::replace(&mut self.tree, Tree::empty());
+        self.tree = Tree::concat(left, other.tree);
+    }
+
+    /// Splits the rope at `char_idx` in `O(log n)` time, retaining
+    /// `[0..char_idx]` in `self` and returning `[char_idx..]` as a new
+    /// `Rope`.
+    ///
+    /// Panics if `char_idx > self.len_chars()`.
+    ///
+    /// ```
+    /// use rope::Rope;
+    ///
+    /// let mut left = Rope::from_str("Hello, world!");
+    /// let right = left.split_off(7);
+    /// assert_eq!(left, "Hello, ");
+    /// assert_eq!(right, "world!");
+    /// ```
+    #[track_caller]
+    pub fn split_off(&mut self, char_idx: usize) -> Rope {
+        if char_idx > self.len_chars() {
+            panic!(
+                "char index {} out of bounds for Rope of length {}",
+                char_idx,
+                self.len_chars()
+            );
+        }
+        let right = self.tree.split_off_char(char_idx);
+        Rope { tree: right }
+    }
+
+    /// Removes all contents from the rope, resetting it to empty.
+    pub fn clear(&mut self) {
+        self.tree = Tree::empty();
+    }
+
+    // -----------------------------------------------------------------------
+    // Element access (O(log n))
+    // -----------------------------------------------------------------------
+
+    /// Returns the byte at `byte_idx`, panicking if `byte_idx >=
+    /// self.len_bytes()`.
+    #[track_caller]
+    pub fn byte(&self, byte_idx: usize) -> u8 {
+        match self.get_byte(byte_idx) {
+            Some(b) => b,
+            None => {
+                panic!(
+                "byte index {} out of bounds for Rope of length {}",
+                byte_idx,
+                self.len_bytes()
+            )
+            }
+        }
+    }
+
+    /// Returns the byte at `byte_idx`, or `None` if out of bounds.
+    pub fn get_byte(&self, byte_idx: usize) -> Option<u8> {
+        if byte_idx >= self.len_bytes() {
+            return None;
+        }
+        Some(node_byte_at(&self.tree.root, byte_idx))
+    }
+
+    /// Returns the Unicode scalar value at `char_idx`, panicking if
+    /// `char_idx >= self.len_chars()`.
+    #[track_caller]
+    pub fn char(&self, char_idx: usize) -> char {
+        match self.get_char(char_idx) {
+            Some(c) => c,
+            None => {
+                panic!(
+                "char index {} out of bounds for Rope of length {}",
+                char_idx,
+                self.len_chars()
+            )
+            }
+        }
+    }
+
+    /// Returns the Unicode scalar value at `char_idx`, or `None` if out of
+    /// bounds.
+    pub fn get_char(&self, char_idx: usize) -> Option<char> {
+        if char_idx >= self.len_chars() {
+            return None;
+        }
+        Some(node_char_at(&self.tree.root, char_idx))
+    }
+
+    // -----------------------------------------------------------------------
+    // Index conversions (O(log n))
+    // -----------------------------------------------------------------------
+
+    /// Converts a byte index (`0..=len_bytes()`) to its char index.
+    ///
+    /// If `byte_idx` falls inside a multi-byte UTF-8 character, returns the
+    /// char index of that character. Panics if `byte_idx > self.len_bytes()`.
+    #[track_caller]
+    pub fn byte_to_char(&self, byte_idx: usize) -> usize {
+        match self.try_byte_to_char(byte_idx) {
+            Some(c) => c,
+            None => {
+                panic!(
+                "byte index {} out of bounds for Rope of length {}",
+                byte_idx,
+                self.len_bytes()
+            )
+            }
+        }
+    }
+
+    /// Fallible version of [`Rope::byte_to_char`].
+    pub fn try_byte_to_char(&self, byte_idx: usize) -> Option<usize> {
+        if byte_idx > self.len_bytes() {
+            return None;
+        }
+        Some(node_byte_to_char(&self.tree.root, byte_idx))
+    }
+
+    /// Converts a char index (`0..=len_chars()`) to its UTF-8 byte index.
+    ///
+    /// Panics if `char_idx > self.len_chars()`.
+    #[track_caller]
+    pub fn char_to_byte(&self, char_idx: usize) -> usize {
+        match self.try_char_to_byte(char_idx) {
+            Some(b) => b,
+            None => {
+                panic!(
+                "char index {} out of bounds for Rope of length {}",
+                char_idx,
+                self.len_chars()
+            )
+            }
+        }
+    }
+
+    /// Fallible version of [`Rope::char_to_byte`].
+    pub fn try_char_to_byte(&self, char_idx: usize) -> Option<usize> {
+        if char_idx > self.len_chars() {
+            return None;
+        }
+        Some(node_char_to_byte(&self.tree.root, char_idx))
+    }
+
+    /// Converts a byte index (`0..=len_bytes()`) to its 0-based line index.
+    ///
+    /// Panics if `byte_idx > self.len_bytes()`.
+    #[track_caller]
+    pub fn byte_to_line(&self, byte_idx: usize) -> usize {
+        match self.try_byte_to_line(byte_idx) {
+            Some(l) => l,
+            None => {
+                panic!(
+                "byte index {} out of bounds for Rope of length {}",
+                byte_idx,
+                self.len_bytes()
+            )
+            }
+        }
+    }
+
+    /// Fallible version of [`Rope::byte_to_line`].
+    pub fn try_byte_to_line(&self, byte_idx: usize) -> Option<usize> {
+        if byte_idx > self.len_bytes() {
+            return None;
+        }
+        Some(node_byte_to_line(&self.tree.root, byte_idx))
+    }
+
+    /// Converts a 0-based line index (`0..=len_lines()`) to its starting UTF-8
+    /// byte index. `line_to_byte(self.len_lines())` returns `self.len_bytes()`.
+    ///
+    /// Panics if `line_idx > self.len_lines()`.
+    #[track_caller]
+    pub fn line_to_byte(&self, line_idx: usize) -> usize {
+        match self.try_line_to_byte(line_idx) {
+            Some(b) => b,
+            None => {
+                panic!(
+                "line index {} out of bounds for Rope with {} lines",
+                line_idx,
+                self.len_lines()
+            )
+            }
+        }
+    }
+
+    /// Fallible version of [`Rope::line_to_byte`].
+    pub fn try_line_to_byte(&self, line_idx: usize) -> Option<usize> {
+        if line_idx > self.len_lines() {
+            return None;
+        }
+        if line_idx == self.len_lines() {
+            return Some(self.len_bytes());
+        }
+        Some(node_line_to_byte(&self.tree.root, line_idx))
+    }
+
+    /// Converts a char index (`0..=len_chars()`) to its 0-based line index.
+    ///
+    /// Panics if `char_idx > self.len_chars()`.
+    #[track_caller]
+    pub fn char_to_line(&self, char_idx: usize) -> usize {
+        match self.try_char_to_line(char_idx) {
+            Some(l) => l,
+            None => {
+                panic!(
+                "char index {} out of bounds for Rope of length {}",
+                char_idx,
+                self.len_chars()
+            )
+            }
+        }
+    }
+
+    /// Fallible version of [`Rope::char_to_line`].
+    pub fn try_char_to_line(&self, char_idx: usize) -> Option<usize> {
+        if char_idx > self.len_chars() {
+            return None;
+        }
+        Some(node_char_to_line(&self.tree.root, char_idx))
+    }
+
+    /// Converts a 0-based line index (`0..=len_lines()`) to its starting char
+    /// index. `line_to_char(self.len_lines())` returns `self.len_chars()`.
+    ///
+    /// Panics if `line_idx > self.len_lines()`.
+    #[track_caller]
+    pub fn line_to_char(&self, line_idx: usize) -> usize {
+        match self.try_line_to_char(line_idx) {
+            Some(c) => c,
+            None => {
+                panic!(
+                "line index {} out of bounds for Rope with {} lines",
+                line_idx,
+                self.len_lines()
+            )
+            }
+        }
+    }
+
+    /// Fallible version of [`Rope::line_to_char`].
+    pub fn try_line_to_char(&self, line_idx: usize) -> Option<usize> {
+        if line_idx > self.len_lines() {
+            return None;
+        }
+        if line_idx == self.len_lines() {
+            return Some(self.len_chars());
+        }
+        Some(node_line_to_char(&self.tree.root, line_idx))
+    }
+
+    // -----------------------------------------------------------------------
+    // Slicing & chunk access
+    // -----------------------------------------------------------------------
+
+    /// Returns a zero-copy [`RopeSlice`] covering the entire rope.
+    pub fn as_slice(&self) -> RopeSlice<'_> {
+        RopeSlice::from_node_bytes(&self.tree.root, self.len_bytes(), 0, self.len_bytes())
+    }
+
+    /// Returns a zero-copy [`RopeSlice`] for the character range
+    /// `start_char..end_char`.
+    ///
+    /// Panics if `start_char > end_char` or `end_char > self.len_chars()`.
+    #[track_caller]
+    pub fn slice(&self, start_char: usize, end_char: usize) -> RopeSlice<'_> {
+        match self.get_slice(start_char, end_char) {
+            Some(s) => s,
+            None => {
+                panic!(
+                "char slice {}..{} out of bounds for Rope of length {}",
+                start_char,
+                end_char,
+                self.len_chars()
+            )
+            }
+        }
+    }
+
+    /// Fallible version of [`Rope::slice`].
+    pub fn get_slice(&self, start_char: usize, end_char: usize) -> Option<RopeSlice<'_>> {
+        if start_char > end_char || end_char > self.len_chars() {
+            return None;
+        }
+        let sb = node_char_to_byte(&self.tree.root, start_char);
+        let eb = node_char_to_byte(&self.tree.root, end_char);
+        Some(RopeSlice::from_node_bytes(
+            &self.tree.root,
+            self.len_bytes(),
+            sb,
+            eb,
+        ))
+    }
+
+    /// Returns a zero-copy [`RopeSlice`] for the byte range
+    /// `start_byte..end_byte`.
+    ///
+    /// Panics if `start_byte > end_byte`, `end_byte > self.len_bytes()`, or
+    /// either bound is not on a UTF-8 character boundary.
+    #[track_caller]
+    pub fn byte_slice(&self, start_byte: usize, end_byte: usize) -> RopeSlice<'_> {
+        match self.get_byte_slice(start_byte, end_byte) {
+            Some(s) => s,
+            None => {
+                panic!(
+                "byte slice {}..{} out of bounds or not on char boundaries for Rope of length {}",
+                start_byte,
+                end_byte,
+                self.len_bytes()
+            )
+            }
+        }
+    }
+
+    /// Fallible version of [`Rope::byte_slice`].
+    pub fn get_byte_slice(&self, start_byte: usize, end_byte: usize) -> Option<RopeSlice<'_>> {
+        let total = self.len_bytes();
+        if start_byte > end_byte || end_byte > total {
+            return None;
+        }
+        if !node_is_char_boundary(&self.tree.root, start_byte, total)
+            || !node_is_char_boundary(&self.tree.root, end_byte, total)
+        {
+            return None;
+        }
+        Some(RopeSlice::from_node_bytes(
+            &self.tree.root,
+            total,
+            start_byte,
+            end_byte,
+        ))
+    }
+
+    /// Returns the 0-based line at `line_idx` (including its trailing line
+    /// break if present).
+    ///
+    /// Panics if `line_idx >= self.len_lines()`.
+    #[track_caller]
+    pub fn line(&self, line_idx: usize) -> RopeSlice<'_> {
+        match self.get_line(line_idx) {
+            Some(l) => l,
+            None => {
+                panic!(
+                "line index {} out of bounds for Rope with {} lines",
+                line_idx,
+                self.len_lines()
+            )
+            }
+        }
+    }
+
+    /// Returns the 0-based line at `line_idx`, or `None` if `line_idx >=
+    /// self.len_lines()`.
+    pub fn get_line(&self, line_idx: usize) -> Option<RopeSlice<'_>> {
+        if line_idx >= self.len_lines() {
+            return None;
+        }
+        let start = self.line_to_byte(line_idx);
+        let end = self.line_to_byte(line_idx + 1);
+        Some(RopeSlice::from_node_bytes(
+            &self.tree.root,
+            self.len_bytes(),
+            start,
+            end,
+        ))
+    }
+
+    /// Returns the leaf chunk containing `byte_idx` together with the chunk's
+    /// starting `(byte_idx, char_idx, line_idx)`.
+    ///
+    /// Valid for `0..=self.len_bytes()`; when `byte_idx == self.len_bytes()`,
+    /// returns the final chunk. Panics if `byte_idx > self.len_bytes()`.
+    #[track_caller]
+    pub fn chunk_at_byte(&self, byte_idx: usize) -> (&str, usize, usize, usize) {
+        if byte_idx > self.len_bytes() {
+            panic!(
+                "byte index {} out of bounds for Rope of length {}",
+                byte_idx,
+                self.len_bytes()
+            );
+        }
+        node_chunk_at_byte(&self.tree.root, byte_idx)
+    }
+
+    /// Returns the leaf chunk containing `char_idx` together with the chunk's
+    /// starting `(byte_idx, char_idx, line_idx)`.
+    ///
+    /// Valid for `0..=self.len_chars()`; when `char_idx == self.len_chars()`,
+    /// returns the final chunk. Panics if `char_idx > self.len_chars()`.
+    #[track_caller]
+    pub fn chunk_at_char(&self, char_idx: usize) -> (&str, usize, usize, usize) {
+        if char_idx > self.len_chars() {
+            panic!(
+                "char index {} out of bounds for Rope of length {}",
+                char_idx,
+                self.len_chars()
+            );
+        }
+        node_chunk_at_char(&self.tree.root, char_idx)
+    }
+
+    /// Returns the leaf chunk containing the start of `line_idx` together with
+    /// the chunk's starting `(byte_idx, char_idx, line_idx)`.
+    ///
+    /// Valid for `0..=self.len_lines()`. Panics if `line_idx >
+    /// self.len_lines()`.
+    #[track_caller]
+    pub fn chunk_at_line(&self, line_idx: usize) -> (&str, usize, usize, usize) {
+        if line_idx > self.len_lines() {
+            panic!(
+                "line index {} out of bounds for Rope with {} lines",
+                line_idx,
+                self.len_lines()
+            );
+        }
+        if line_idx == self.len_lines() {
+            return node_chunk_at_byte(&self.tree.root, self.len_bytes());
+        }
+        node_chunk_at_line(&self.tree.root, line_idx)
+    }
+
+    // -----------------------------------------------------------------------
+    // Iterators & output
+    // -----------------------------------------------------------------------
+
+    /// Returns an iterator over the non-empty UTF-8 leaf chunks of the rope.
+    pub fn chunks(&self) -> Chunks<'_> {
+        match &*self.tree.root {
+            Node::Leaf(s) => Chunks::from_str(s.as_str()),
+            Node::Internal(_) => Chunks::from_tree(&self.tree.root, 0, self.len_bytes()),
+        }
+    }
+
+    /// Returns an iterator over all lines of the rope.
+    pub fn lines(&self) -> Lines<'_> {
+        Lines::new(self.as_slice())
+    }
+
+    /// Returns an iterator over the Unicode scalar values of the rope.
+    pub fn chars(&self) -> Chars<'_> {
+        Chars::new(self.chunks(), self.len_chars())
+    }
+
+    /// Returns an iterator over the UTF-8 bytes of the rope.
+    pub fn bytes(&self) -> Bytes<'_> {
+        Bytes::new(self.chunks(), self.len_bytes())
+    }
+
+    /// Writes the entire rope directly to an [`std::io::Write`] sink without
+    /// intermediate allocation.
+    pub fn write_to<W: io::Write>(&self, w: &mut W) -> io::Result<()> {
+        for chunk in self.chunks() {
+            w.write_all(chunk.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Allocates a new `String` containing the full text of the rope.
+    pub fn to_string(&self) -> String {
+        let mut out = String::with_capacity(self.len_bytes());
+        for chunk in self.chunks() {
+            out.push_str(chunk);
+        }
+        out
+    }
+
+    /// Returns `true` if two ropes share the exact same root node allocation.
+    pub fn ptr_eq(&self, other: &Rope) -> bool {
+        Arc::ptr_eq(&self.tree.root, &other.tree.root)
+    }
+
+    /// Asserts internal B-tree, summary, and CRLF invariants. Used in tests.
+    #[doc(hidden)]
+    pub fn assert_invariants(&self) {
+        self.tree.assert_invariants();
+    }
+}
+
+impl Default for Rope {
+    fn default() -> Rope {
+        Rope::new()
+    }
+}
+
+impl From<&str> for Rope {
+    fn from(s: &str) -> Rope {
+        Rope::from_str(s)
+    }
+}
+
+impl From<String> for Rope {
+    fn from(s: String) -> Rope {
+        Rope::from_str(s.as_str())
+    }
+}
+
+impl From<Rope> for String {
+    fn from(r: Rope) -> String {
+        r.to_string()
+    }
+}
+
+impl Display for Rope {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        for chunk in self.chunks() {
+            f.write_str(chunk)?;
+        }
+        Ok(())
+    }
+}
+
+impl Debug for Rope {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        Debug::fmt(&self.to_string(), f)
+    }
+}
+
+impl PartialEq for Rope {
+    fn eq(&self, other: &Rope) -> bool {
+        if Arc::ptr_eq(&self.tree.root, &other.tree.root) {
+            return true;
+        }
+        if self.len_bytes() != other.len_bytes() || self.len_chars() != other.len_chars() {
+            return false;
+        }
+        chunks_eq(self.chunks(), other.chunks())
+    }
+}
+
+impl Eq for Rope {}
+
+impl PartialEq<str> for Rope {
+    fn eq(&self, other: &str) -> bool {
+        if self.len_bytes() != other.len() {
+            return false;
+        }
+        chunks_eq(self.chunks(), Chunks::from_str(other))
+    }
+}
+
+impl<'a> PartialEq<&'a str> for Rope {
+    fn eq(&self, other: &&'a str) -> bool {
+        *self == **other
+    }
+}
+
+impl PartialEq<String> for Rope {
+    fn eq(&self, other: &String) -> bool {
+        *self == *other.as_str()
+    }
+}
+
+impl<'a> PartialEq<RopeSlice<'a>> for Rope {
+    fn eq(&self, other: &RopeSlice<'a>) -> bool {
+        if self.len_bytes() != other.len_bytes() || self.len_chars() != other.len_chars() {
+            return false;
+        }
+        chunks_eq(self.chunks(), other.chunks())
+    }
+}
+
+impl<'a> PartialEq<Rope> for RopeSlice<'a> {
+    fn eq(&self, other: &Rope) -> bool {
+        *other == *self
+    }
+}
+
+impl PartialEq<Rope> for &str {
+    fn eq(&self, other: &Rope) -> bool {
+        *other == **self
+    }
+}
+
+impl PartialEq<Rope> for String {
+    fn eq(&self, other: &Rope) -> bool {
+        *other == *self.as_str()
+    }
+}

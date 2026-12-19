@@ -1,0 +1,733 @@
+//! Zero-copy borrowed view (`RopeSlice`) into a [`crate::Rope`].
+
+use std::{
+    fmt::{self, Debug, Display, Formatter},
+    io,
+};
+
+use crate::{
+    Rope,
+    iter::{Bytes, Chars, Chunks, Lines},
+    metrics::{
+        Metrics, str_byte_to_char, str_byte_to_line, str_char_to_byte, str_char_to_line,
+        str_get_char, str_line_to_byte, str_line_to_char,
+    },
+    tree::{
+        Node, node_byte_at, node_byte_to_char, node_byte_to_line, node_char_at, node_char_to_byte,
+        node_char_to_line, node_chunk_at_byte, node_is_char_boundary, node_is_crlf_split_at,
+        node_line_to_byte, node_line_to_char, node_narrow_to_range,
+    },
+};
+
+#[derive(Clone, Copy)]
+enum SliceData<'a> {
+    /// Fast path: the slice lies completely inside a single contiguous `&str`.
+    Str(&'a str),
+    /// Multi-chunk path: references the tightest enclosing B-tree subtree and a
+    /// byte range `[start_byte..end_byte]` relative to that subtree.
+    Tree {
+        root: &'a Node,
+        root_bytes: usize,
+        start_byte: usize,
+        end_byte: usize,
+        start_char: usize,
+        base_line: usize,
+    },
+}
+
+/// An immutable, zero-copy view into a subrange of a [`Rope`].
+///
+/// When the slice falls within a single leaf chunk (such as most individual
+/// lines in source code), [`RopeSlice::as_str`] returns `Some(&str)` directly
+/// in `O(1)` time without copying.
+#[derive(Clone, Copy)]
+pub struct RopeSlice<'a> {
+    data: SliceData<'a>,
+    metrics: Metrics,
+}
+
+impl<'a> RopeSlice<'a> {
+    /// Creates a `RopeSlice` directly from a `&str`.
+    pub(crate) fn from_str(s: &'a str) -> RopeSlice<'a> {
+        RopeSlice {
+            data: SliceData::Str(s),
+            metrics: Metrics::of_str(s),
+        }
+    }
+
+    /// Creates a `RopeSlice` covering the byte range `[start_byte..end_byte]`
+    /// inside `node` (which has total length `total_bytes`).
+    ///
+    /// Caller guarantees `start_byte <= end_byte <= total_bytes` and that both
+    /// bounds are valid UTF-8 character boundaries.
+    pub(crate) fn from_node_bytes(
+        node: &'a Node,
+        total_bytes: usize,
+        start_byte: usize,
+        end_byte: usize,
+    ) -> RopeSlice<'a> {
+        if start_byte == end_byte {
+            return RopeSlice {
+                data: SliceData::Str(""),
+                metrics: Metrics::ZERO,
+            };
+        }
+        let (narrow, s_byte, e_byte, narrow_bytes) =
+            node_narrow_to_range(node, start_byte, end_byte, total_bytes);
+        match narrow {
+            Node::Leaf(s) => RopeSlice::from_str(&s.as_str()[s_byte..e_byte]),
+            Node::Internal(_) => {
+                let start_char = node_byte_to_char(narrow, s_byte);
+                let end_char = node_byte_to_char(narrow, e_byte);
+                let base_line = node_byte_to_line(narrow, s_byte);
+                let end_line = node_byte_to_line(narrow, e_byte);
+                let extra_cr = if node_is_crlf_split_at(narrow, e_byte, narrow_bytes) {
+                    1
+                } else {
+                    0
+                };
+                let metrics = Metrics {
+                    bytes: e_byte - s_byte,
+                    chars: end_char - start_char,
+                    lines: (end_line - base_line) + extra_cr,
+                };
+                RopeSlice {
+                    data: SliceData::Tree {
+                        root: narrow,
+                        root_bytes: narrow_bytes,
+                        start_byte: s_byte,
+                        end_byte: e_byte,
+                        start_char,
+                        base_line,
+                    },
+                    metrics,
+                }
+            }
+        }
+    }
+
+    /// Returns the length of this slice in UTF-8 bytes.
+    #[inline]
+    pub fn len_bytes(&self) -> usize {
+        self.metrics.bytes
+    }
+
+    /// Returns the length of this slice in Unicode scalar values (`char`s).
+    #[inline]
+    pub fn len_chars(&self) -> usize {
+        self.metrics.chars
+    }
+
+    /// Returns the number of lines in this slice (always at least `1`).
+    #[inline]
+    pub fn len_lines(&self) -> usize {
+        self.metrics.lines + 1
+    }
+
+    /// Returns `true` if this slice contains zero bytes.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.metrics.bytes == 0
+    }
+
+    /// Returns the underlying `&str` in `O(1)` time if this slice is stored in
+    /// a single contiguous leaf chunk, or `None` if it spans multiple
+    /// chunks.
+    #[inline]
+    pub fn as_str(&self) -> Option<&'a str> {
+        match self.data {
+            SliceData::Str(s) => Some(s),
+            SliceData::Tree { .. } => None,
+        }
+    }
+
+    /// Returns the byte at `byte_idx`, panicking if out of bounds.
+    #[track_caller]
+    pub fn byte(&self, byte_idx: usize) -> u8 {
+        match self.get_byte(byte_idx) {
+            Some(b) => b,
+            None => {
+                panic!(
+                "byte index {} out of bounds for RopeSlice of length {}",
+                byte_idx, self.metrics.bytes
+            )
+            }
+        }
+    }
+
+    /// Returns the byte at `byte_idx`, or `None` if out of bounds.
+    pub fn get_byte(&self, byte_idx: usize) -> Option<u8> {
+        if byte_idx >= self.metrics.bytes {
+            return None;
+        }
+        match self.data {
+            SliceData::Str(s) => Some(s.as_bytes()[byte_idx]),
+            SliceData::Tree {
+                root, start_byte, ..
+            } => Some(node_byte_at(root, start_byte + byte_idx)),
+        }
+    }
+
+    /// Returns the `char` at `char_idx`, panicking if out of bounds.
+    #[track_caller]
+    pub fn char(&self, char_idx: usize) -> char {
+        match self.get_char(char_idx) {
+            Some(c) => c,
+            None => {
+                panic!(
+                "char index {} out of bounds for RopeSlice of length {}",
+                char_idx, self.metrics.chars
+            )
+            }
+        }
+    }
+
+    /// Returns the `char` at `char_idx`, or `None` if out of bounds.
+    pub fn get_char(&self, char_idx: usize) -> Option<char> {
+        if char_idx >= self.metrics.chars {
+            return None;
+        }
+        match self.data {
+            SliceData::Str(s) => str_get_char(s, char_idx),
+            SliceData::Tree {
+                root, start_char, ..
+            } => Some(node_char_at(root, start_char + char_idx)),
+        }
+    }
+
+    /// Converts a byte index (`0..=len_bytes()`) to its char index.
+    #[track_caller]
+    pub fn byte_to_char(&self, byte_idx: usize) -> usize {
+        match self.try_byte_to_char(byte_idx) {
+            Some(c) => c,
+            None => {
+                panic!(
+                "byte index {} out of bounds for RopeSlice of length {}",
+                byte_idx, self.metrics.bytes
+            )
+            }
+        }
+    }
+
+    /// Fallible version of [`RopeSlice::byte_to_char`].
+    pub fn try_byte_to_char(&self, byte_idx: usize) -> Option<usize> {
+        if byte_idx > self.metrics.bytes {
+            return None;
+        }
+        match self.data {
+            SliceData::Str(s) => Some(str_byte_to_char(s, byte_idx)),
+            SliceData::Tree {
+                root,
+                start_byte,
+                start_char,
+                ..
+            } => Some(node_byte_to_char(root, start_byte + byte_idx) - start_char),
+        }
+    }
+
+    /// Converts a char index (`0..=len_chars()`) to its byte index.
+    #[track_caller]
+    pub fn char_to_byte(&self, char_idx: usize) -> usize {
+        match self.try_char_to_byte(char_idx) {
+            Some(b) => b,
+            None => {
+                panic!(
+                "char index {} out of bounds for RopeSlice of length {}",
+                char_idx, self.metrics.chars
+            )
+            }
+        }
+    }
+
+    /// Fallible version of [`RopeSlice::char_to_byte`].
+    pub fn try_char_to_byte(&self, char_idx: usize) -> Option<usize> {
+        if char_idx > self.metrics.chars {
+            return None;
+        }
+        match self.data {
+            SliceData::Str(s) => Some(str_char_to_byte(s, char_idx)),
+            SliceData::Tree {
+                root,
+                start_byte,
+                start_char,
+                ..
+            } => Some(node_char_to_byte(root, start_char + char_idx) - start_byte),
+        }
+    }
+
+    /// Converts a byte index (`0..=len_bytes()`) to its 0-based line index.
+    #[track_caller]
+    pub fn byte_to_line(&self, byte_idx: usize) -> usize {
+        match self.try_byte_to_line(byte_idx) {
+            Some(l) => l,
+            None => {
+                panic!(
+                "byte index {} out of bounds for RopeSlice of length {}",
+                byte_idx, self.metrics.bytes
+            )
+            }
+        }
+    }
+
+    /// Fallible version of [`RopeSlice::byte_to_line`].
+    pub fn try_byte_to_line(&self, byte_idx: usize) -> Option<usize> {
+        if byte_idx > self.metrics.bytes {
+            return None;
+        }
+        if byte_idx == self.metrics.bytes {
+            return Some(self.metrics.lines);
+        }
+        match self.data {
+            SliceData::Str(s) => Some(str_byte_to_line(s, byte_idx)),
+            SliceData::Tree {
+                root,
+                start_byte,
+                base_line,
+                ..
+            } => Some(node_byte_to_line(root, start_byte + byte_idx) - base_line),
+        }
+    }
+
+    /// Converts a char index (`0..=len_chars()`) to its 0-based line index.
+    #[track_caller]
+    pub fn char_to_line(&self, char_idx: usize) -> usize {
+        match self.try_char_to_line(char_idx) {
+            Some(l) => l,
+            None => {
+                panic!(
+                "char index {} out of bounds for RopeSlice of length {}",
+                char_idx, self.metrics.chars
+            )
+            }
+        }
+    }
+
+    /// Fallible version of [`RopeSlice::char_to_line`].
+    pub fn try_char_to_line(&self, char_idx: usize) -> Option<usize> {
+        if char_idx > self.metrics.chars {
+            return None;
+        }
+        if char_idx == self.metrics.chars {
+            return Some(self.metrics.lines);
+        }
+        match self.data {
+            SliceData::Str(s) => Some(str_char_to_line(s, char_idx)),
+            SliceData::Tree {
+                root,
+                start_char,
+                base_line,
+                ..
+            } => Some(node_char_to_line(root, start_char + char_idx) - base_line),
+        }
+    }
+
+    /// Converts a 0-based line index (`0..=len_lines()`) to its starting byte
+    /// index.
+    #[track_caller]
+    pub fn line_to_byte(&self, line_idx: usize) -> usize {
+        match self.try_line_to_byte(line_idx) {
+            Some(b) => b,
+            None => {
+                panic!(
+                "line index {} out of bounds for RopeSlice with {} lines",
+                line_idx,
+                self.len_lines()
+            )
+            }
+        }
+    }
+
+    /// Fallible version of [`RopeSlice::line_to_byte`].
+    pub fn try_line_to_byte(&self, line_idx: usize) -> Option<usize> {
+        if line_idx > self.len_lines() {
+            return None;
+        }
+        if line_idx == 0 {
+            return Some(0);
+        }
+        if line_idx == self.len_lines() {
+            return Some(self.metrics.bytes);
+        }
+        match self.data {
+            SliceData::Str(s) => Some(str_line_to_byte(s, line_idx)),
+            SliceData::Tree {
+                root,
+                start_byte,
+                end_byte,
+                base_line,
+                ..
+            } => {
+                let global = node_line_to_byte(root, base_line + line_idx);
+                let clamped = if global > end_byte { end_byte } else { global };
+                Some(clamped - start_byte)
+            }
+        }
+    }
+
+    /// Converts a 0-based line index (`0..=len_lines()`) to its starting char
+    /// index.
+    #[track_caller]
+    pub fn line_to_char(&self, line_idx: usize) -> usize {
+        match self.try_line_to_char(line_idx) {
+            Some(c) => c,
+            None => {
+                panic!(
+                "line index {} out of bounds for RopeSlice with {} lines",
+                line_idx,
+                self.len_lines()
+            )
+            }
+        }
+    }
+
+    /// Fallible version of [`RopeSlice::line_to_char`].
+    pub fn try_line_to_char(&self, line_idx: usize) -> Option<usize> {
+        if line_idx > self.len_lines() {
+            return None;
+        }
+        if line_idx == 0 {
+            return Some(0);
+        }
+        if line_idx == self.len_lines() {
+            return Some(self.metrics.chars);
+        }
+        match self.data {
+            SliceData::Str(s) => Some(str_line_to_char(s, line_idx)),
+            SliceData::Tree {
+                root,
+                start_char,
+                base_line,
+                ..
+            } => {
+                let end_char = start_char + self.metrics.chars;
+                let global = node_line_to_char(root, base_line + line_idx);
+                let clamped = if global > end_char { end_char } else { global };
+                Some(clamped - start_char)
+            }
+        }
+    }
+
+    /// Returns a sub-slice for the character range `start_char..end_char`.
+    ///
+    /// Panics if `start_char > end_char` or `end_char > self.len_chars()`.
+    #[track_caller]
+    pub fn slice(&self, start_char: usize, end_char: usize) -> RopeSlice<'a> {
+        match self.get_slice(start_char, end_char) {
+            Some(s) => s,
+            None => {
+                panic!(
+                "char slice {}..{} out of bounds for RopeSlice of length {}",
+                start_char, end_char, self.metrics.chars
+            )
+            }
+        }
+    }
+
+    /// Fallible version of [`RopeSlice::slice`].
+    pub fn get_slice(&self, start_char: usize, end_char: usize) -> Option<RopeSlice<'a>> {
+        if start_char > end_char || end_char > self.metrics.chars {
+            return None;
+        }
+        let sb = self.char_to_byte(start_char);
+        let eb = self.char_to_byte(end_char);
+        Some(self.byte_slice(sb, eb))
+    }
+
+    /// Returns a sub-slice for the byte range `start_byte..end_byte`.
+    ///
+    /// Panics if `start_byte > end_byte`, `end_byte > self.len_bytes()`, or
+    /// either bound is not on a UTF-8 character boundary.
+    #[track_caller]
+    pub fn byte_slice(&self, start_byte: usize, end_byte: usize) -> RopeSlice<'a> {
+        match self.get_byte_slice(start_byte, end_byte) {
+            Some(s) => s,
+            None => {
+                panic!(
+                "byte slice {}..{} out of bounds or not on char boundaries for RopeSlice of length {}",
+                start_byte, end_byte, self.metrics.bytes
+            )
+            }
+        }
+    }
+
+    /// Fallible version of [`RopeSlice::byte_slice`].
+    pub fn get_byte_slice(&self, start_byte: usize, end_byte: usize) -> Option<RopeSlice<'a>> {
+        if start_byte > end_byte || end_byte > self.metrics.bytes {
+            return None;
+        }
+        match self.data {
+            SliceData::Str(s) => {
+                if !s.is_char_boundary(start_byte) || !s.is_char_boundary(end_byte) {
+                    return None;
+                }
+                Some(RopeSlice::from_str(&s[start_byte..end_byte]))
+            }
+            SliceData::Tree {
+                root,
+                root_bytes,
+                start_byte: base_start,
+                ..
+            } => {
+                let gs = base_start + start_byte;
+                let ge = base_start + end_byte;
+                if !node_is_char_boundary(root, gs, root_bytes)
+                    || !node_is_char_boundary(root, ge, root_bytes)
+                {
+                    return None;
+                }
+                Some(RopeSlice::from_node_bytes(root, root_bytes, gs, ge))
+            }
+        }
+    }
+
+    /// Returns the 0-based line at `line_idx` (including its trailing line
+    /// break if present). Panics if `line_idx >= self.len_lines()`.
+    #[track_caller]
+    pub fn line(&self, line_idx: usize) -> RopeSlice<'a> {
+        match self.get_line(line_idx) {
+            Some(l) => l,
+            None => {
+                panic!(
+                "line index {} out of bounds for RopeSlice with {} lines",
+                line_idx,
+                self.len_lines()
+            )
+            }
+        }
+    }
+
+    /// Returns the 0-based line at `line_idx`, or `None` if `line_idx >=
+    /// self.len_lines()`.
+    pub fn get_line(&self, line_idx: usize) -> Option<RopeSlice<'a>> {
+        if line_idx >= self.len_lines() {
+            return None;
+        }
+        let start = self.line_to_byte(line_idx);
+        let end = self.line_to_byte(line_idx + 1);
+        Some(self.byte_slice(start, end))
+    }
+
+    /// Returns the chunk containing `byte_idx` together with its starting
+    /// `(byte_idx, char_idx, line_idx)` relative to this slice.
+    #[track_caller]
+    pub fn chunk_at_byte(&self, byte_idx: usize) -> (&'a str, usize, usize, usize) {
+        if byte_idx > self.metrics.bytes {
+            panic!(
+                "byte index {} out of bounds for RopeSlice of length {}",
+                byte_idx, self.metrics.bytes
+            );
+        }
+        match self.data {
+            SliceData::Str(s) => (s, 0, 0, 0),
+            SliceData::Tree {
+                root,
+                start_byte,
+                end_byte,
+                start_char,
+                base_line,
+                ..
+            } => {
+                let query = if byte_idx == self.metrics.bytes {
+                    end_byte - 1
+                } else {
+                    start_byte + byte_idx
+                };
+                let (raw_chunk, raw_b, raw_c, raw_l) = node_chunk_at_byte(root, query);
+                let clip_start = if raw_b < start_byte {
+                    start_byte - raw_b
+                } else {
+                    0
+                };
+                let raw_end = raw_b + raw_chunk.len();
+                let clip_end = if raw_end > end_byte {
+                    end_byte - raw_b
+                } else {
+                    raw_chunk.len()
+                };
+                let chunk = &raw_chunk[clip_start..clip_end];
+                let chunk_byte = (raw_b + clip_start) - start_byte;
+                let chunk_char = if clip_start == 0 {
+                    raw_c - start_char
+                } else {
+                    0
+                };
+                let chunk_line = if clip_start == 0 {
+                    raw_l - base_line
+                } else {
+                    0
+                };
+                (chunk, chunk_byte, chunk_char, chunk_line)
+            }
+        }
+    }
+
+    /// Returns an iterator over the UTF-8 chunks of this slice.
+    pub fn chunks(&self) -> Chunks<'a> {
+        match self.data {
+            SliceData::Str(s) => Chunks::from_str(s),
+            SliceData::Tree {
+                root,
+                start_byte,
+                end_byte,
+                ..
+            } => Chunks::from_tree(root, start_byte, end_byte),
+        }
+    }
+
+    /// Returns an iterator over the lines of this slice.
+    pub fn lines(&self) -> Lines<'a> {
+        Lines::new(*self)
+    }
+
+    /// Returns an iterator over the Unicode scalar values of this slice.
+    pub fn chars(&self) -> Chars<'a> {
+        Chars::new(self.chunks(), self.metrics.chars)
+    }
+
+    /// Returns an iterator over the UTF-8 bytes of this slice.
+    pub fn bytes(&self) -> Bytes<'a> {
+        Bytes::new(self.chunks(), self.metrics.bytes)
+    }
+
+    /// Writes the contents of this slice directly to an [`std::io::Write`] sink
+    /// without intermediate string allocation.
+    pub fn write_to<W: io::Write>(&self, w: &mut W) -> io::Result<()> {
+        for chunk in self.chunks() {
+            w.write_all(chunk.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Allocates a new `String` containing the text of this slice.
+    pub fn to_string(&self) -> String {
+        let mut out = String::with_capacity(self.metrics.bytes);
+        for chunk in self.chunks() {
+            out.push_str(chunk);
+        }
+        out
+    }
+
+    /// Materializes this slice into an owned [`Rope`].
+    pub fn to_rope(&self) -> Rope {
+        match self.data {
+            SliceData::Str(s) => Rope::from_str(s),
+            SliceData::Tree { .. } => {
+                let s = self.to_string();
+                Rope::from_str(s.as_str())
+            }
+        }
+    }
+}
+
+/// Compares two chunk streams for byte-for-byte equality without allocation.
+pub(crate) fn chunks_eq<'a, 'b>(mut a: Chunks<'a>, mut b: Chunks<'b>) -> bool {
+    let mut sa: &[u8] = &[];
+    let mut sb: &[u8] = &[];
+    loop {
+        if sa.is_empty() {
+            match a.next() {
+                Some(c) => sa = c.as_bytes(),
+                None => {}
+            }
+        }
+        if sb.is_empty() {
+            match b.next() {
+                Some(c) => sb = c.as_bytes(),
+                None => {}
+            }
+        }
+        if sa.is_empty() && sb.is_empty() {
+            return true;
+        }
+        if sa.is_empty() || sb.is_empty() {
+            return false;
+        }
+        let n = if sa.len() < sb.len() {
+            sa.len()
+        } else {
+            sb.len()
+        };
+        if &sa[..n] != &sb[..n] {
+            return false;
+        }
+        sa = &sa[n..];
+        sb = &sb[n..];
+    }
+}
+
+impl<'a> Display for RopeSlice<'a> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        for chunk in self.chunks() {
+            f.write_str(chunk)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Debug for RopeSlice<'a> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        Debug::fmt(&self.to_string(), f)
+    }
+}
+
+impl<'a, 'b> PartialEq<RopeSlice<'b>> for RopeSlice<'a> {
+    fn eq(&self, other: &RopeSlice<'b>) -> bool {
+        if self.metrics.bytes != other.metrics.bytes || self.metrics.chars != other.metrics.chars {
+            return false;
+        }
+        match (self.as_str(), other.as_str()) {
+            (Some(a), Some(b)) => a == b,
+            _ => chunks_eq(self.chunks(), other.chunks()),
+        }
+    }
+}
+
+impl<'a> Eq for RopeSlice<'a> {}
+
+impl<'a> PartialEq<str> for RopeSlice<'a> {
+    fn eq(&self, other: &str) -> bool {
+        if self.metrics.bytes != other.len() {
+            return false;
+        }
+        match self.as_str() {
+            Some(s) => s == other,
+            None => chunks_eq(self.chunks(), Chunks::from_str(other)),
+        }
+    }
+}
+
+impl<'a, 'b> PartialEq<&'b str> for RopeSlice<'a> {
+    fn eq(&self, other: &&'b str) -> bool {
+        *self == **other
+    }
+}
+
+impl<'a> PartialEq<String> for RopeSlice<'a> {
+    fn eq(&self, other: &String) -> bool {
+        *self == *other.as_str()
+    }
+}
+
+impl<'a> PartialEq<RopeSlice<'a>> for &str {
+    fn eq(&self, other: &RopeSlice<'a>) -> bool {
+        *other == **self
+    }
+}
+
+impl<'a> PartialEq<RopeSlice<'a>> for String {
+    fn eq(&self, other: &RopeSlice<'a>) -> bool {
+        *other == *self.as_str()
+    }
+}
+
+impl<'a> From<RopeSlice<'a>> for String {
+    fn from(s: RopeSlice<'a>) -> String {
+        s.to_string()
+    }
+}
+
+impl<'a> From<RopeSlice<'a>> for Rope {
+    fn from(s: RopeSlice<'a>) -> Rope {
+        s.to_rope()
+    }
+}

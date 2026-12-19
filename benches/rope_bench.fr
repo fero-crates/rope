@@ -1,0 +1,86 @@
+use std::bench::{Bencher, black_box};
+
+use rope::Rope;
+
+fn make_1mb_text() -> String {
+    let line = "fn process_line(idx: usize, text: &str) -> usize { idx + text.len() } // café\n";
+    let target = 1_048_576usize;
+    let mut s = String::with_capacity(target + line.len());
+    while s.len() < target {
+        s.push_str(line);
+    }
+    s
+}
+
+#[bench]
+fn bench_from_str_1mb(b: &mut Bencher) {
+    let text = make_1mb_text();
+    b.set_bytes(text.len() as u64);
+    b.iter(|| Rope::from_str(black_box(text.as_str())));
+}
+
+#[bench]
+fn bench_random_insert_remove_1mb(b: &mut Bencher) {
+    let text = make_1mb_text();
+    let mut r = Rope::from_str(text.as_str());
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    b.iter(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let max_pos = r.len_chars() - 16;
+        let pos = (state as usize) % max_pos;
+        r.insert(pos, "edited! ");
+        r.remove(pos, pos + 8);
+        black_box(r.len_bytes())
+    });
+}
+
+#[bench]
+fn bench_line_to_byte_1mb(b: &mut Bencher) {
+    let text = make_1mb_text();
+    let r = Rope::from_str(text.as_str());
+    let n_lines = r.len_lines();
+    let mut state: u64 = 0x1234_5678_9ABC_DEF1;
+    b.iter(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let line_idx = (state as usize) % n_lines;
+        black_box(r.line_to_byte(black_box(line_idx)))
+    });
+}
+
+#[bench]
+fn bench_byte_to_char_1mb(b: &mut Bencher) {
+    let text = make_1mb_text();
+    let r = Rope::from_str(text.as_str());
+    let n_bytes = r.len_bytes();
+    let mut state: u64 = 0xCAFE_BABE_DEAD_BEEF;
+    b.iter(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let byte_idx = (state as usize) % n_bytes;
+        black_box(r.byte_to_char(black_box(byte_idx)))
+    });
+}
+
+#[bench]
+fn bench_clone_o1_1mb(b: &mut Bencher) {
+    let text = make_1mb_text();
+    let r = Rope::from_str(text.as_str());
+    b.iter(|| black_box(r.clone()));
+}
+
+#[bench]
+fn bench_clone_cow_edit_1mb(b: &mut Bencher) {
+    let text = make_1mb_text();
+    let base = Rope::from_str(text.as_str());
+    let mid = base.len_chars() / 2;
+    b.iter(|| {
+        let mut copy = base.clone();
+        copy.insert(black_box(mid), "x");
+        black_box(copy.len_bytes())
+    });
+}

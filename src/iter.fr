@@ -1,0 +1,305 @@
+//! Zero-copy iterators over a [`crate::Rope`] or [`crate::RopeSlice`].
+
+use crate::{
+    metrics::find_next_line_end,
+    slice::RopeSlice,
+    tree::{InternalNode, Node},
+};
+
+/// Maximum B-tree depth supported by stack-allocated iterators.
+/// With a minimum branching factor of 4 and 500-byte leaves, depth 24 covers
+/// over 10^17 bytes.
+const MAX_STACK_DEPTH: usize = 24;
+
+/// An iterator over the UTF-8 leaf chunks of a [`crate::Rope`] or
+/// [`RopeSlice`].
+///
+/// Yields only non-empty `&str` chunks. An empty rope or slice yields no items.
+#[derive(Clone)]
+pub struct Chunks<'a> {
+    stack: [Option<(&'a InternalNode, usize)>; MAX_STACK_DEPTH],
+    depth: usize,
+    first_chunk: Option<&'a str>,
+    remaining_bytes: usize,
+}
+
+impl<'a> Chunks<'a> {
+    /// Creates an iterator yielding a single chunk (or none if `s` is empty).
+    pub(crate) fn from_str(s: &'a str) -> Chunks<'a> {
+        Chunks {
+            stack: [None; MAX_STACK_DEPTH],
+            depth: 0,
+            first_chunk: if s.is_empty() { None } else { Some(s) },
+            remaining_bytes: 0,
+        }
+    }
+
+    /// Creates an iterator yielding the chunks covering
+    /// `[start_byte..end_byte]` within `root`.
+    pub(crate) fn from_tree(root: &'a Node, start_byte: usize, end_byte: usize) -> Chunks<'a> {
+        let mut iter = Chunks {
+            stack: [None; MAX_STACK_DEPTH],
+            depth: 0,
+            first_chunk: None,
+            remaining_bytes: 0,
+        };
+        if start_byte >= end_byte {
+            return iter;
+        }
+        let total = end_byte - start_byte;
+        let mut node = root;
+        let mut offset = start_byte;
+        loop {
+            match node {
+                Node::Leaf(s) => {
+                    let avail = s.len() - offset;
+                    let take = if avail < total { avail } else { total };
+                    iter.first_chunk = Some(&s.as_str()[offset..offset + take]);
+                    iter.remaining_bytes = total - take;
+                    return iter;
+                }
+                Node::Internal(internal) => {
+                    let mut i: usize = 0;
+                    let last = internal.children.len() - 1;
+                    while i < last && internal.summaries[i].bytes <= offset {
+                        offset -= internal.summaries[i].bytes;
+                        i += 1;
+                    }
+                    iter.stack[iter.depth] = Some((internal, i + 1));
+                    iter.depth += 1;
+                    node = &internal.children[i];
+                }
+            }
+        }
+    }
+}
+
+impl<'a> Iterator for Chunks<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        if let Some(chunk) = self.first_chunk.take() {
+            return Some(chunk);
+        }
+        if self.remaining_bytes == 0 {
+            return None;
+        }
+        while self.depth > 0 {
+            let (internal, next_idx) = self.stack[self.depth - 1].unwrap();
+            if next_idx < internal.children.len() {
+                self.stack[self.depth - 1] = Some((internal, next_idx + 1));
+                let mut node: &'a Node = &internal.children[next_idx];
+                loop {
+                    match node {
+                        Node::Leaf(s) => {
+                            let take = if s.len() < self.remaining_bytes {
+                                s.len()
+                            } else {
+                                self.remaining_bytes
+                            };
+                            self.remaining_bytes -= take;
+                            return Some(&s.as_str()[..take]);
+                        }
+                        Node::Internal(child_int) => {
+                            self.stack[self.depth] = Some((child_int, 1));
+                            self.depth += 1;
+                            node = &child_int.children[0];
+                        }
+                    }
+                }
+            } else {
+                self.depth -= 1;
+            }
+        }
+        None
+    }
+}
+
+/// An iterator over the UTF-8 bytes of a [`crate::Rope`] or [`RopeSlice`].
+#[derive(Clone)]
+pub struct Bytes<'a> {
+    chunks: Chunks<'a>,
+    cur: &'a [u8],
+    idx: usize,
+    remaining: usize,
+}
+
+impl<'a> Bytes<'a> {
+    pub(crate) fn new(chunks: Chunks<'a>, len_bytes: usize) -> Bytes<'a> {
+        Bytes {
+            chunks,
+            cur: &[],
+            idx: 0,
+            remaining: len_bytes,
+        }
+    }
+}
+
+impl<'a> Iterator for Bytes<'a> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<u8> {
+        while self.idx >= self.cur.len() {
+            match self.chunks.next() {
+                Some(chunk) => {
+                    self.cur = chunk.as_bytes();
+                    self.idx = 0;
+                }
+                None => return None,
+            }
+        }
+        let b = self.cur[self.idx];
+        self.idx += 1;
+        self.remaining -= 1;
+        Some(b)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+/// An iterator over the Unicode scalar values (`char`) of a [`crate::Rope`] or
+/// [`RopeSlice`].
+#[derive(Clone)]
+pub struct Chars<'a> {
+    chunks: Chunks<'a>,
+    cur: std::str::Chars<'a>,
+    remaining: usize,
+}
+
+impl<'a> Chars<'a> {
+    pub(crate) fn new(chunks: Chunks<'a>, len_chars: usize) -> Chars<'a> {
+        Chars {
+            chunks,
+            cur: "".chars(),
+            remaining: len_chars,
+        }
+    }
+}
+
+impl<'a> Iterator for Chars<'a> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        loop {
+            if let Some(c) = self.cur.next() {
+                self.remaining -= 1;
+                return Some(c);
+            }
+            match self.chunks.next() {
+                Some(chunk) => {
+                    self.cur = chunk.chars();
+                }
+                None => return None,
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+/// An iterator over the lines of a [`crate::Rope`] or [`RopeSlice`].
+///
+/// Each yielded [`RopeSlice`] includes its trailing line break (`\n`, `\r\n`,
+/// or `\r`) if present. Yields exactly [`RopeSlice::len_lines`] items,
+/// including a trailing empty line when the text ends with a line break (or
+/// when the text is empty).
+#[derive(Clone)]
+pub struct Lines<'a> {
+    source: RopeSlice<'a>,
+    chunks: Chunks<'a>,
+    cur_chunk: &'a str,
+    cur_chunk_start_byte: usize,
+    cur_in_chunk: usize,
+    remaining: usize,
+}
+
+impl<'a> Lines<'a> {
+    pub(crate) fn new(source: RopeSlice<'a>) -> Lines<'a> {
+        let mut chunks = source.chunks();
+        let first = match chunks.next() {
+            Some(c) => c,
+            None => "",
+        };
+        Lines {
+            source,
+            chunks,
+            cur_chunk: first,
+            cur_chunk_start_byte: 0,
+            cur_in_chunk: 0,
+            remaining: source.len_lines(),
+        }
+    }
+}
+
+impl<'a> Iterator for Lines<'a> {
+    type Item = RopeSlice<'a>;
+
+    fn next(&mut self) -> Option<RopeSlice<'a>> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+
+        // Advance to the next chunk if we finished the current one.
+        if self.cur_in_chunk >= self.cur_chunk.len() {
+            self.cur_chunk_start_byte += self.cur_chunk.len();
+            match self.chunks.next() {
+                Some(next_c) => {
+                    self.cur_chunk = next_c;
+                    self.cur_in_chunk = 0;
+                }
+                None => {
+                    self.cur_chunk = "";
+                    self.cur_in_chunk = 0;
+                    return Some(RopeSlice::from_str(""));
+                }
+            }
+        }
+
+        // Fast path: line break lies inside the current chunk.
+        if let Some(end_in_chunk) = find_next_line_end(self.cur_chunk, self.cur_in_chunk) {
+            let line = &self.cur_chunk[self.cur_in_chunk..end_in_chunk];
+            self.cur_in_chunk = end_in_chunk;
+            return Some(RopeSlice::from_str(line));
+        }
+
+        // No line break in the remainder of `cur_chunk`: scan forward across
+        // subsequent chunks until we find one or hit EOF.
+        let line_start_byte = self.cur_chunk_start_byte + self.cur_in_chunk;
+        let first_rem = &self.cur_chunk[self.cur_in_chunk..];
+        let mut crossed_chunk = false;
+
+        loop {
+            self.cur_chunk_start_byte += self.cur_chunk.len();
+            match self.chunks.next() {
+                Some(next_c) => {
+                    crossed_chunk = true;
+                    self.cur_chunk = next_c;
+                    self.cur_in_chunk = 0;
+                    if let Some(end_in_chunk) = find_next_line_end(self.cur_chunk, 0) {
+                        let line_end_byte = self.cur_chunk_start_byte + end_in_chunk;
+                        self.cur_in_chunk = end_in_chunk;
+                        return Some(self.source.byte_slice(line_start_byte, line_end_byte));
+                    }
+                }
+                None => {
+                    let line_end_byte = self.cur_chunk_start_byte;
+                    self.cur_chunk = "";
+                    self.cur_in_chunk = 0;
+                    if !crossed_chunk {
+                        return Some(RopeSlice::from_str(first_rem));
+                    }
+                    return Some(self.source.byte_slice(line_start_byte, line_end_byte));
+                }
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}

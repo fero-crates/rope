@@ -1,0 +1,1338 @@
+//! Copy-on-write B-tree backing [`crate::Rope`].
+
+use std::sync::Arc;
+
+use crate::metrics::{
+    Metrics, ends_with_cr, safe_split_point, starts_with_lf, str_byte_to_char, str_byte_to_line,
+    str_char_to_byte, str_char_to_line, str_get_char, str_line_to_byte, str_line_to_char,
+};
+
+/// Minimum byte length of a non-root leaf chunk.
+pub(crate) const MIN_LEAF_BYTES: usize = 500;
+/// Maximum byte length of any leaf chunk.
+pub(crate) const MAX_LEAF_BYTES: usize = 1024;
+/// Target byte length used during bulk construction.
+pub(crate) const TARGET_LEAF_BYTES: usize = 768;
+/// Maximum text length handled by the single-leaf in-place insert fast path.
+const SMALL_INSERT_MAX_BYTES: usize = 512;
+
+/// Minimum number of children for a non-root internal node.
+pub(crate) const MIN_CHILDREN: usize = 4;
+/// Maximum number of children for an internal node.
+pub(crate) const MAX_CHILDREN: usize = 8;
+/// Target child count used during bulk construction.
+const TARGET_CHILDREN: usize = 6;
+
+/// An internal B-tree node storing child subtrees and their cached summaries.
+#[derive(Clone)]
+pub(crate) struct InternalNode {
+    pub(crate) children: Vec<Arc<Node>>,
+    pub(crate) summaries: Vec<Metrics>,
+}
+
+impl InternalNode {
+    fn total_metrics(&self) -> Metrics {
+        let mut total = Metrics::ZERO;
+        for m in self.summaries.iter() {
+            total = total.add(*m);
+        }
+        total
+    }
+}
+
+/// A node in the rope's B-tree.
+#[derive(Clone)]
+pub(crate) enum Node {
+    Leaf(String),
+    Internal(InternalNode),
+}
+
+/// Owned B-tree root with cached total metrics and height (`0` for a single
+/// leaf).
+#[derive(Clone)]
+pub(crate) struct Tree {
+    pub(crate) root: Arc<Node>,
+    pub(crate) metrics: Metrics,
+    pub(crate) height: usize,
+}
+
+impl Tree {
+    /// Creates an empty tree (a single empty leaf at height 0).
+    pub(crate) fn empty() -> Tree {
+        Tree {
+            root: Arc::new(Node::Leaf(String::new())),
+            metrics: Metrics::ZERO,
+            height: 0,
+        }
+    }
+
+    /// Creates a height-0 tree from a single leaf string whose length is `<=
+    /// MAX_LEAF_BYTES`.
+    fn from_single_leaf(s: String) -> Tree {
+        let metrics = Metrics::of_str(s.as_str());
+        Tree {
+            root: Arc::new(Node::Leaf(s)),
+            metrics,
+            height: 0,
+        }
+    }
+
+    /// Builds a balanced B-tree bottom-up in `O(n)` time from `s`.
+    pub(crate) fn from_str(s: &str) -> Tree {
+        if s.len() <= MAX_LEAF_BYTES {
+            return Tree::from_single_leaf(String::from(s));
+        }
+
+        // Partition `s` into well-balanced leaf chunks without splitting UTF-8
+        // characters or `\r\n` sequences.
+        let mut level: Vec<(Arc<Node>, Metrics)> =
+            Vec::with_capacity(s.len() / TARGET_LEAF_BYTES + 2);
+        let mut rem = s;
+        while rem.len() > MAX_LEAF_BYTES {
+            let target = if rem.len() <= MAX_LEAF_BYTES + MIN_LEAF_BYTES {
+                rem.len() / 2
+            } else {
+                TARGET_LEAF_BYTES
+            };
+            let cut = safe_split_point(rem, target);
+            let piece = &rem[..cut];
+            level.push((
+                Arc::new(Node::Leaf(String::from(piece))),
+                Metrics::of_str(piece),
+            ));
+            rem = &rem[cut..];
+        }
+        level.push((
+            Arc::new(Node::Leaf(String::from(rem))),
+            Metrics::of_str(rem),
+        ));
+
+        // Group nodes bottom-up into internal levels of
+        // `MIN_CHILDREN..=MAX_CHILDREN`.
+        let mut height: usize = 0;
+        while level.len() > 1 {
+            let mut next_level: Vec<(Arc<Node>, Metrics)> =
+                Vec::with_capacity(level.len() / TARGET_CHILDREN + 1);
+            let mut i: usize = 0;
+            let total = level.len();
+            while i < total {
+                let remaining = total - i;
+                let take = if remaining <= MAX_CHILDREN {
+                    remaining
+                } else if remaining < TARGET_CHILDREN + MIN_CHILDREN {
+                    remaining / 2
+                } else {
+                    TARGET_CHILDREN
+                };
+                let mut children = Vec::with_capacity(take);
+                let mut summaries = Vec::with_capacity(take);
+                let mut group_metrics = Metrics::ZERO;
+                for j in 0..take {
+                    let child = Arc::clone(&level[i + j].0);
+                    let m = level[i + j].1;
+                    children.push(child);
+                    summaries.push(m);
+                    group_metrics = group_metrics.add(m);
+                }
+                next_level.push((
+                    Arc::new(Node::Internal(InternalNode {
+                        children,
+                        summaries,
+                    })),
+                    group_metrics,
+                ));
+                i += take;
+            }
+            level = next_level;
+            height += 1;
+        }
+
+        let (root, metrics) = level.pop().unwrap();
+        Tree {
+            root,
+            metrics,
+            height,
+        }
+    }
+
+    /// Inserts `text` at `char_idx` (`0..=self.metrics.chars`).
+    pub(crate) fn insert(&mut self, char_idx: usize, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if text.len() <= SMALL_INSERT_MAX_BYTES {
+            let ins_byte = self.insert_small_raw(char_idx, text);
+            let end_byte = ins_byte + text.len();
+            if starts_with_lf(text) && ins_byte > 0 {
+                self.fix_crlf_seam_at(ins_byte);
+            }
+            if ends_with_cr(text) && end_byte < self.metrics.bytes {
+                self.fix_crlf_seam_at(end_byte);
+            }
+        } else {
+            let right = self.split_off_char(char_idx);
+            let middle = Tree::from_str(text);
+            let left = std::mem::replace(self, Tree::empty());
+            *self = Tree::concat(Tree::concat(left, middle), right);
+        }
+    }
+
+    /// Single-leaf fast-path insert without CRLF seam post-fixup.
+    /// Returns the global byte index where `text` was inserted.
+    fn insert_small_raw(&mut self, char_idx: usize, text: &str) -> usize {
+        let (new_metrics, ins_byte, split_opt) = insert_small_node(&mut self.root, char_idx, text);
+        match split_opt {
+            None => {
+                self.metrics = new_metrics;
+            }
+            Some((right_node, right_metrics)) => {
+                let left_node = Arc::clone(&self.root);
+                let total = new_metrics.add(right_metrics);
+                self.root = Arc::new(Node::Internal(InternalNode {
+                    children: vec![left_node, right_node],
+                    summaries: vec![new_metrics, right_metrics],
+                }));
+                self.metrics = total;
+                self.height += 1;
+            }
+        }
+        ins_byte
+    }
+
+    /// Removes the character range `start_char..end_char`.
+    pub(crate) fn remove(&mut self, start_char: usize, end_char: usize) {
+        if start_char == end_char {
+            return;
+        }
+        if start_char == 0 && end_char == self.metrics.chars {
+            *self = Tree::empty();
+            return;
+        }
+        if let Some(start_byte) = self.remove_in_single_leaf(start_char, end_char) {
+            if start_byte > 0 && start_byte < self.metrics.bytes {
+                self.fix_crlf_seam_at(start_byte);
+            }
+            return;
+        }
+        // Multi-leaf removal via O(log n) split + concat.
+        let mut tail = self.split_off_char(start_char);
+        let right = tail.split_off_char(end_char - start_char);
+        let left = std::mem::replace(self, Tree::empty());
+        *self = Tree::concat(left, right);
+    }
+
+    /// Attempts to remove `start_char..end_char` in-place when it lies inside a
+    /// single leaf. Returns `Some(start_byte)` on success, or `None` if the
+    /// range spans multiple leaves.
+    fn remove_in_single_leaf(&mut self, start_char: usize, end_char: usize) -> Option<usize> {
+        let (new_metrics, start_byte) =
+            remove_single_leaf_node(&mut self.root, start_char, end_char)?;
+        self.metrics = new_metrics;
+        // Collapse root if it became a single-child internal node.
+        loop {
+            let single = match &*self.root {
+                Node::Internal(internal) if internal.children.len() == 1 => {
+                    Some(Arc::clone(&internal.children[0]))
+                }
+                _ => None,
+            };
+            match single {
+                Some(child) => {
+                    self.root = child;
+                    self.height -= 1;
+                }
+                None => break,
+            }
+        }
+        Some(start_byte)
+    }
+
+    /// Repairs a split `\r\n` sequence sitting exactly at `seam_byte`, if one
+    /// exists.
+    fn fix_crlf_seam_at(&mut self, seam_byte: usize) {
+        if seam_byte == 0 || seam_byte >= self.metrics.bytes {
+            return;
+        }
+        let need_fix = {
+            let (chunk, chunk_byte, chunk_char, _) = node_chunk_at_byte(&self.root, seam_byte);
+            if chunk_byte != seam_byte || !starts_with_lf(chunk) {
+                None
+            } else {
+                let (prev_chunk, _, _, _) = node_chunk_at_byte(&self.root, seam_byte - 1);
+                if ends_with_cr(prev_chunk) {
+                    Some(chunk_char)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(seam_char) = need_fix {
+            let _ = self.remove_in_single_leaf(seam_char, seam_char + 1);
+            let _ = self.insert_small_raw(seam_char, "\n");
+        }
+    }
+
+    /// Splits the tree at `char_idx`, retaining `[0..char_idx]` in `self` and
+    /// returning `[char_idx..]` as a new `Tree`.
+    pub(crate) fn split_off_char(&mut self, char_idx: usize) -> Tree {
+        if char_idx == 0 {
+            return std::mem::replace(self, Tree::empty());
+        }
+        if char_idx == self.metrics.chars {
+            return Tree::empty();
+        }
+        let byte_idx = node_char_to_byte(&self.root, char_idx);
+        let original = std::mem::replace(self, Tree::empty());
+        let (left, right) = split_node_at_byte(&original.root, original.height, byte_idx);
+        *self = left;
+        right
+    }
+
+    /// Concatenates `left` and `right` in `O(log n)` time while preserving all
+    /// B-tree and CRLF invariants.
+    pub(crate) fn concat(mut left: Tree, mut right: Tree) -> Tree {
+        if left.metrics.bytes == 0 {
+            return right;
+        }
+        if right.metrics.bytes == 0 {
+            return left;
+        }
+
+        // Fast path: both are single leaves.
+        if left.height == 0 && right.height == 0 {
+            let ls = match &*left.root {
+                Node::Leaf(s) => s.as_str(),
+                Node::Internal(_) => unreachable!(),
+            };
+            let rs = match &*right.root {
+                Node::Leaf(s) => s.as_str(),
+                Node::Internal(_) => unreachable!(),
+            };
+            let total_bytes = ls.len() + rs.len();
+            let mut combined = String::with_capacity(total_bytes);
+            combined.push_str(ls);
+            combined.push_str(rs);
+            if total_bytes <= MAX_LEAF_BYTES {
+                return Tree::from_single_leaf(combined);
+            }
+            let cut = safe_split_point(combined.as_str(), total_bytes / 2);
+            let left_str = String::from(&combined.as_str()[..cut]);
+            let right_str = String::from(&combined.as_str()[cut..]);
+            let lm = Metrics::of_str(left_str.as_str());
+            let rm = Metrics::of_str(right_str.as_str());
+            return Tree {
+                root: Arc::new(Node::Internal(InternalNode {
+                    children: vec![Arc::new(Node::Leaf(left_str)), Arc::new(Node::Leaf(right_str))],
+                    summaries: vec![lm, rm],
+                })),
+                metrics: lm.add(rm),
+                height: 1,
+            };
+        }
+
+        // If either side is a small single leaf (< MIN_LEAF_BYTES), splice it
+        // directly into the other tree's edge leaf (handling any CRLF seam).
+        if left.height == 0 && left.metrics.bytes < MIN_LEAF_BYTES {
+            let text = match &*left.root {
+                Node::Leaf(s) => s.as_str(),
+                Node::Internal(_) => unreachable!(),
+            };
+            right.insert(0, text);
+            return right;
+        }
+        if right.height == 0 && right.metrics.bytes < MIN_LEAF_BYTES {
+            let text = match &*right.root {
+                Node::Leaf(s) => s.as_str(),
+                Node::Internal(_) => unreachable!(),
+            };
+            let end_char = left.metrics.chars;
+            left.insert(end_char, text);
+            return left;
+        }
+
+        // Ensure no CRLF seam exists between the end of `left` and start of
+        // `right`.
+        let has_seam = node_byte_at(&left.root, left.metrics.bytes - 1) == b'\r'
+            && node_byte_at(&right.root, 0) == b'\n';
+        if has_seam {
+            let _ = right.remove_in_single_leaf(0, 1);
+            let end_char = left.metrics.chars;
+            let _ = left.insert_small_raw(end_char, "\n");
+            // Re-check emptiness / small leaf after removing 1 byte from right.
+            if right.metrics.bytes == 0 {
+                return left;
+            }
+            if right.height == 0 && right.metrics.bytes < MIN_LEAF_BYTES {
+                let text = match &*right.root {
+                    Node::Leaf(s) => s.as_str(),
+                    Node::Internal(_) => unreachable!(),
+                };
+                let end_c = left.metrics.chars;
+                left.insert(end_c, text);
+                return left;
+            }
+        }
+
+        // Both trees now have valid leaf sizes (>= MIN_LEAF_BYTES) and no CRLF
+        // seam.
+        if left.height == right.height {
+            if left.height == 0 {
+                let total = left.metrics.add(right.metrics);
+                return Tree {
+                    root: Arc::new(Node::Internal(InternalNode {
+                        children: vec![left.root, right.root],
+                        summaries: vec![left.metrics, right.metrics],
+                    })),
+                    metrics: total,
+                    height: 1,
+                };
+            }
+            // Both are internal nodes at the same height >= 1.
+            let total = left.metrics.add(right.metrics);
+            let h = left.height;
+            let mut l_node = Arc::unwrap_or_clone(left.root);
+            let r_node = Arc::unwrap_or_clone(right.root);
+            let l_int = match &mut l_node {
+                Node::Internal(x) => x,
+                Node::Leaf(_) => unreachable!(),
+            };
+            let r_int = match r_node {
+                Node::Internal(x) => x,
+                Node::Leaf(_) => unreachable!(),
+            };
+            let sum_children = l_int.children.len() + r_int.children.len();
+            if sum_children <= MAX_CHILDREN {
+                l_int.children.extend(r_int.children);
+                l_int.summaries.extend(r_int.summaries);
+                return Tree {
+                    root: Arc::new(l_node),
+                    metrics: total,
+                    height: h,
+                };
+            }
+            if l_int.children.len() >= MIN_CHILDREN && r_int.children.len() >= MIN_CHILDREN {
+                let lm = l_int.total_metrics();
+                let rm = r_int.total_metrics();
+                return Tree {
+                    root: Arc::new(Node::Internal(InternalNode {
+                        children: vec![Arc::new(l_node), Arc::new(Node::Internal(r_int))],
+                        summaries: vec![lm, rm],
+                    })),
+                    metrics: total,
+                    height: h + 1,
+                };
+            }
+            // Redistribute children evenly across two internal nodes.
+            l_int.children.extend(r_int.children);
+            l_int.summaries.extend(r_int.summaries);
+            let mid = l_int.children.len() / 2;
+            let right_children = l_int.children.split_off(mid);
+            let right_summaries = l_int.summaries.split_off(mid);
+            let lm = l_int.total_metrics();
+            let right_int = InternalNode {
+                children: right_children,
+                summaries: right_summaries,
+            };
+            let rm = right_int.total_metrics();
+            return Tree {
+                root: Arc::new(Node::Internal(InternalNode {
+                    children: vec![Arc::new(l_node), Arc::new(Node::Internal(right_int))],
+                    summaries: vec![lm, rm],
+                })),
+                metrics: total,
+                height: h + 1,
+            };
+        }
+
+        if left.height > right.height {
+            let (new_m, split_opt) = append_right_subtree(
+                &mut left.root,
+                left.height,
+                right.root,
+                right.metrics,
+                right.height,
+            );
+            match split_opt {
+                None => {
+                    left.metrics = new_m;
+                    left
+                }
+                Some((extra, extra_m)) => Tree {
+                    root: Arc::new(Node::Internal(InternalNode {
+                        children: vec![left.root, extra],
+                        summaries: vec![new_m, extra_m],
+                    })),
+                    metrics: new_m.add(extra_m),
+                    height: left.height + 1,
+                },
+            }
+        } else {
+            let (new_m, split_opt) = prepend_left_subtree(
+                &mut right.root,
+                right.height,
+                left.root,
+                left.metrics,
+                left.height,
+            );
+            match split_opt {
+                None => {
+                    right.metrics = new_m;
+                    right
+                }
+                Some((extra_left, extra_m)) => Tree {
+                    root: Arc::new(Node::Internal(InternalNode {
+                        children: vec![extra_left, right.root],
+                        summaries: vec![extra_m, new_m],
+                    })),
+                    metrics: extra_m.add(new_m),
+                    height: right.height + 1,
+                },
+            }
+        }
+    }
+
+    /// Asserts every B-tree, summary, and CRLF invariant. Intended for tests.
+    pub(crate) fn assert_invariants(&self) {
+        let mut prev_ended_cr = false;
+        let computed = check_node_invariants(&self.root, self.height, true, &mut prev_ended_cr);
+        assert_eq!(
+            computed, self.metrics,
+            "tree root metrics mismatch: computed {:?} != stored {:?}",
+            computed, self.metrics
+        );
+    }
+}
+
+fn check_node_invariants(
+    node: &Node,
+    expected_height: usize,
+    is_root: bool,
+    prev_ended_cr: &mut bool,
+) -> Metrics {
+    match node {
+        Node::Leaf(s) => {
+            assert_eq!(expected_height, 0, "leaf found at non-zero height {}", expected_height);
+            assert!(
+                s.len() <= MAX_LEAF_BYTES,
+                "leaf len {} exceeds MAX_LEAF_BYTES {}",
+                s.len(),
+                MAX_LEAF_BYTES
+            );
+            assert!(
+                is_root || s.len() >= MIN_LEAF_BYTES,
+                "non-root leaf len {} below MIN_LEAF_BYTES {}",
+                s.len(),
+                MIN_LEAF_BYTES
+            );
+            if *prev_ended_cr && starts_with_lf(s.as_str()) {
+                panic!("CRLF sequence split across adjacent leaf chunks");
+            }
+            *prev_ended_cr = ends_with_cr(s.as_str());
+            Metrics::of_str(s.as_str())
+        }
+        Node::Internal(internal) => {
+            assert!(expected_height > 0, "internal node found at height 0");
+            assert_eq!(
+                internal.children.len(),
+                internal.summaries.len(),
+                "children/summaries length mismatch"
+            );
+            let min_c = if is_root { 2 } else { MIN_CHILDREN };
+            assert!(
+                internal.children.len() >= min_c && internal.children.len() <= MAX_CHILDREN,
+                "internal node child count {} outside {}..={}",
+                internal.children.len(),
+                min_c,
+                MAX_CHILDREN
+            );
+            let mut total = Metrics::ZERO;
+            for i in 0..internal.children.len() {
+                let child_m = check_node_invariants(
+                    &internal.children[i],
+                    expected_height - 1,
+                    false,
+                    prev_ended_cr,
+                );
+                assert_eq!(
+                    child_m, internal.summaries[i],
+                    "child {} summary mismatch",
+                    i
+                );
+                total = total.add(child_m);
+            }
+            total
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast leaf string splicing helpers
+// ---------------------------------------------------------------------------
+
+fn splice_insert_leaf(s: &mut String, byte_idx: usize, text: &str) {
+    if byte_idx == s.len() {
+        s.push_str(text);
+        return;
+    }
+    let mut out = String::with_capacity(s.len() + text.len());
+    out.push_str(&s.as_str()[..byte_idx]);
+    out.push_str(text);
+    out.push_str(&s.as_str()[byte_idx..]);
+    *s = out;
+}
+
+fn splice_remove_leaf(s: &mut String, start_byte: usize, end_byte: usize) {
+    if end_byte == s.len() {
+        s.truncate(start_byte);
+        return;
+    }
+    let mut out = String::with_capacity(start_byte + (s.len() - end_byte));
+    out.push_str(&s.as_str()[..start_byte]);
+    out.push_str(&s.as_str()[end_byte..]);
+    *s = out;
+}
+
+// ---------------------------------------------------------------------------
+// Recursive COW mutation helpers
+// ---------------------------------------------------------------------------
+
+fn insert_small_node(
+    node: &mut Arc<Node>,
+    char_idx: usize,
+    text: &str,
+) -> (Metrics, usize, Option<(Arc<Node>, Metrics)>) {
+    match Arc::make_mut(node) {
+        Node::Leaf(s) => {
+            let local_byte = str_char_to_byte(s.as_str(), char_idx);
+            splice_insert_leaf(s, local_byte, text);
+            if s.len() <= MAX_LEAF_BYTES {
+                return (Metrics::of_str(s.as_str()), local_byte, None);
+            }
+            let cut = safe_split_point(s.as_str(), s.len() / 2);
+            let right_str = String::from(&s.as_str()[cut..]);
+            s.truncate(cut);
+            let left_m = Metrics::of_str(s.as_str());
+            let right_m = Metrics::of_str(right_str.as_str());
+            (
+                left_m,
+                local_byte,
+                Some((Arc::new(Node::Leaf(right_str)), right_m)),
+            )
+        }
+        Node::Internal(internal) => {
+            let mut acc_bytes: usize = 0;
+            let mut acc_chars: usize = 0;
+            let mut idx: usize = 0;
+            let last = internal.children.len() - 1;
+            while idx < last && acc_chars + internal.summaries[idx].chars < char_idx {
+                acc_bytes += internal.summaries[idx].bytes;
+                acc_chars += internal.summaries[idx].chars;
+                idx += 1;
+            }
+            let (child_m, local_byte, split_opt) =
+                insert_small_node(&mut internal.children[idx], char_idx - acc_chars, text);
+            internal.summaries[idx] = child_m;
+            if let Some((right_child, right_m)) = split_opt {
+                internal.children.insert(idx + 1, right_child);
+                internal.summaries.insert(idx + 1, right_m);
+            }
+            if internal.children.len() <= MAX_CHILDREN {
+                return (internal.total_metrics(), acc_bytes + local_byte, None);
+            }
+            let mid = internal.children.len() / 2;
+            let right_children = internal.children.split_off(mid);
+            let right_summaries = internal.summaries.split_off(mid);
+            let left_m = internal.total_metrics();
+            let right_node = InternalNode {
+                children: right_children,
+                summaries: right_summaries,
+            };
+            let right_m = right_node.total_metrics();
+            (
+                left_m,
+                acc_bytes + local_byte,
+                Some((Arc::new(Node::Internal(right_node)), right_m)),
+            )
+        }
+    }
+}
+
+fn remove_single_leaf_node(
+    node: &mut Arc<Node>,
+    start_char: usize,
+    end_char: usize,
+) -> Option<(Metrics, usize)> {
+    // Check if the range fits in a single child BEFORE taking mutable COW
+    // ownership so multi-leaf removals don't unnecessarily clone shared Arc
+    // nodes.
+    let target_child = match &**node {
+        Node::Leaf(_) => None,
+        Node::Internal(internal) => {
+            let mut acc_bytes: usize = 0;
+            let mut acc_chars: usize = 0;
+            let mut idx: usize = 0;
+            let len = internal.children.len();
+            while idx + 1 < len && acc_chars + internal.summaries[idx].chars <= start_char {
+                acc_bytes += internal.summaries[idx].bytes;
+                acc_chars += internal.summaries[idx].chars;
+                idx += 1;
+            }
+            if end_char <= acc_chars + internal.summaries[idx].chars {
+                Some((idx, acc_bytes, acc_chars))
+            } else {
+                return None;
+            }
+        }
+    };
+
+    match Arc::make_mut(node) {
+        Node::Leaf(s) => {
+            let sb = str_char_to_byte(s.as_str(), start_char);
+            let eb = str_char_to_byte(s.as_str(), end_char);
+            splice_remove_leaf(s, sb, eb);
+            Some((Metrics::of_str(s.as_str()), sb))
+        }
+        Node::Internal(internal) => {
+            let (idx, acc_bytes, acc_chars) = target_child.unwrap();
+            let (child_m, local_byte) = remove_single_leaf_node(
+                &mut internal.children[idx],
+                start_char - acc_chars,
+                end_char - acc_chars,
+            )?;
+            internal.summaries[idx] = child_m;
+
+            let child_is_leaf = match &*internal.children[idx] {
+                Node::Leaf(_) => true,
+                Node::Internal(_) => false,
+            };
+            if child_is_leaf && internal.summaries[idx].bytes < MIN_LEAF_BYTES {
+                rebalance_child_leaf(internal, idx);
+            } else if !child_is_leaf {
+                let needs_rebalance = match &*internal.children[idx] {
+                    Node::Internal(c) => c.children.len() < MIN_CHILDREN,
+                    Node::Leaf(_) => false,
+                };
+                if needs_rebalance {
+                    rebalance_child_internal(internal, idx);
+                }
+            }
+            Some((internal.total_metrics(), acc_bytes + local_byte))
+        }
+    }
+}
+
+fn rebalance_child_leaf(internal: &mut InternalNode, idx: usize) {
+    if internal.children.len() < 2 {
+        return;
+    }
+    let (left_i, right_i) = if idx > 0 { (idx - 1, idx) } else { (0, 1) };
+    let combined_bytes = internal.summaries[left_i].bytes + internal.summaries[right_i].bytes;
+    if combined_bytes <= MAX_LEAF_BYTES {
+        let right_node = internal.children.remove(right_i);
+        internal.summaries.remove(right_i);
+        let right_str = match &*right_node {
+            Node::Leaf(s) => s.as_str(),
+            Node::Internal(_) => unreachable!(),
+        };
+        let left_leaf = match Arc::make_mut(&mut internal.children[left_i]) {
+            Node::Leaf(s) => s,
+            Node::Internal(_) => unreachable!(),
+        };
+        left_leaf.push_str(right_str);
+        internal.summaries[left_i] = Metrics::of_str(left_leaf.as_str());
+    } else {
+        let mut combined = String::with_capacity(combined_bytes);
+        match &*internal.children[left_i] {
+            Node::Leaf(s) => combined.push_str(s.as_str()),
+            Node::Internal(_) => unreachable!(),
+        }
+        match &*internal.children[right_i] {
+            Node::Leaf(s) => combined.push_str(s.as_str()),
+            Node::Internal(_) => unreachable!(),
+        }
+        let cut = safe_split_point(combined.as_str(), combined_bytes / 2);
+        let left_str = String::from(&combined.as_str()[..cut]);
+        let right_str = String::from(&combined.as_str()[cut..]);
+        let lm = Metrics::of_str(left_str.as_str());
+        let rm = Metrics::of_str(right_str.as_str());
+        internal.children[left_i] = Arc::new(Node::Leaf(left_str));
+        internal.summaries[left_i] = lm;
+        internal.children[right_i] = Arc::new(Node::Leaf(right_str));
+        internal.summaries[right_i] = rm;
+    }
+}
+
+fn rebalance_child_internal(internal: &mut InternalNode, idx: usize) {
+    if internal.children.len() < 2 {
+        return;
+    }
+    let (left_i, right_i) = if idx > 0 { (idx - 1, idx) } else { (0, 1) };
+    let left_len = match &*internal.children[left_i] {
+        Node::Internal(c) => c.children.len(),
+        Node::Leaf(_) => unreachable!(),
+    };
+    let right_len = match &*internal.children[right_i] {
+        Node::Internal(c) => c.children.len(),
+        Node::Leaf(_) => unreachable!(),
+    };
+    let total = left_len + right_len;
+    if total <= MAX_CHILDREN {
+        let right_arc = internal.children.remove(right_i);
+        let right_m = internal.summaries.remove(right_i);
+        let right_int = match Arc::unwrap_or_clone(right_arc) {
+            Node::Internal(c) => c,
+            Node::Leaf(_) => unreachable!(),
+        };
+        let left_int = match Arc::make_mut(&mut internal.children[left_i]) {
+            Node::Internal(c) => c,
+            Node::Leaf(_) => unreachable!(),
+        };
+        left_int.children.extend(right_int.children);
+        left_int.summaries.extend(right_int.summaries);
+        internal.summaries[left_i] = internal.summaries[left_i].add(right_m);
+    } else {
+        let mid = total / 2;
+        let mut all_children = Vec::with_capacity(total);
+        let mut all_summaries = Vec::with_capacity(total);
+        match &*internal.children[left_i] {
+            Node::Internal(c) => {
+                for i in 0..c.children.len() {
+                    all_children.push(Arc::clone(&c.children[i]));
+                    all_summaries.push(c.summaries[i]);
+                }
+            }
+            Node::Leaf(_) => unreachable!(),
+        }
+        match &*internal.children[right_i] {
+            Node::Internal(c) => {
+                for i in 0..c.children.len() {
+                    all_children.push(Arc::clone(&c.children[i]));
+                    all_summaries.push(c.summaries[i]);
+                }
+            }
+            Node::Leaf(_) => unreachable!(),
+        }
+        let right_children = all_children.split_off(mid);
+        let right_summaries = all_summaries.split_off(mid);
+        let left_node = InternalNode {
+            children: all_children,
+            summaries: all_summaries,
+        };
+        let right_node = InternalNode {
+            children: right_children,
+            summaries: right_summaries,
+        };
+        let lm = left_node.total_metrics();
+        let rm = right_node.total_metrics();
+        internal.children[left_i] = Arc::new(Node::Internal(left_node));
+        internal.summaries[left_i] = lm;
+        internal.children[right_i] = Arc::new(Node::Internal(right_node));
+        internal.summaries[right_i] = rm;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// B-tree split and height-guided concat helpers
+// ---------------------------------------------------------------------------
+
+fn tree_from_slice_of_children(
+    children: &[Arc<Node>],
+    summaries: &[Metrics],
+    child_height: usize,
+) -> Tree {
+    if children.is_empty() {
+        return Tree::empty();
+    }
+    if children.len() == 1 {
+        return Tree {
+            root: Arc::clone(&children[0]),
+            metrics: summaries[0],
+            height: child_height,
+        };
+    }
+    let mut c = Vec::with_capacity(children.len());
+    let mut s = Vec::with_capacity(summaries.len());
+    let mut total = Metrics::ZERO;
+    for i in 0..children.len() {
+        c.push(Arc::clone(&children[i]));
+        s.push(summaries[i]);
+        total = total.add(summaries[i]);
+    }
+    Tree {
+        root: Arc::new(Node::Internal(InternalNode {
+            children: c,
+            summaries: s,
+        })),
+        metrics: total,
+        height: child_height + 1,
+    }
+}
+
+fn split_node_at_byte(node: &Node, height: usize, byte_idx: usize) -> (Tree, Tree) {
+    match node {
+        Node::Leaf(s) => {
+            let (l, r) = s.as_str().split_at(byte_idx);
+            let left = if l.is_empty() {
+                Tree::empty()
+            } else {
+                Tree::from_single_leaf(String::from(l))
+            };
+            let right = if r.is_empty() {
+                Tree::empty()
+            } else {
+                Tree::from_single_leaf(String::from(r))
+            };
+            (left, right)
+        }
+        Node::Internal(internal) => {
+            let mut acc: usize = 0;
+            let mut idx: usize = 0;
+            let len = internal.children.len();
+            while idx < len {
+                let next_acc = acc + internal.summaries[idx].bytes;
+                if byte_idx <= next_acc {
+                    if byte_idx == next_acc {
+                        let left = tree_from_slice_of_children(
+                            &internal.children[..idx + 1],
+                            &internal.summaries[..idx + 1],
+                            height - 1,
+                        );
+                        let right = tree_from_slice_of_children(
+                            &internal.children[idx + 1..],
+                            &internal.summaries[idx + 1..],
+                            height - 1,
+                        );
+                        return (left, right);
+                    }
+                    let left_prefix = tree_from_slice_of_children(
+                        &internal.children[..idx],
+                        &internal.summaries[..idx],
+                        height - 1,
+                    );
+                    let right_suffix = tree_from_slice_of_children(
+                        &internal.children[idx + 1..],
+                        &internal.summaries[idx + 1..],
+                        height - 1,
+                    );
+                    let (mid_left, mid_right) =
+                        split_node_at_byte(&internal.children[idx], height - 1, byte_idx - acc);
+                    return (
+                        Tree::concat(left_prefix, mid_left),
+                        Tree::concat(mid_right, right_suffix),
+                    );
+                }
+                acc = next_acc;
+                idx += 1;
+            }
+            // Fallback for byte_idx == total_bytes
+            let full = tree_from_slice_of_children(
+                internal.children.as_slice(),
+                internal.summaries.as_slice(),
+                height - 1,
+            );
+            (full, Tree::empty())
+        }
+    }
+}
+
+/// Appends `right_root` (of height `right_h < left_h`) onto the rightmost edge
+/// of `left_node`.
+fn append_right_subtree(
+    left_node: &mut Arc<Node>,
+    left_h: usize,
+    right_root: Arc<Node>,
+    right_m: Metrics,
+    right_h: usize,
+) -> (Metrics, Option<(Arc<Node>, Metrics)>) {
+    let internal = match Arc::make_mut(left_node) {
+        Node::Internal(x) => x,
+        Node::Leaf(_) => unreachable!(),
+    };
+    if right_h == 0 && left_h == 1 {
+        internal.children.push(right_root);
+        internal.summaries.push(right_m);
+    } else if left_h == right_h {
+        let r_int = match Arc::unwrap_or_clone(right_root) {
+            Node::Internal(x) => x,
+            Node::Leaf(_) => unreachable!(),
+        };
+        internal.children.extend(r_int.children);
+        internal.summaries.extend(r_int.summaries);
+    } else {
+        let last = internal.children.len() - 1;
+        let (child_m, split_opt) = append_right_subtree(
+            &mut internal.children[last],
+            left_h - 1,
+            right_root,
+            right_m,
+            right_h,
+        );
+        internal.summaries[last] = child_m;
+        if let Some((extra, extra_m)) = split_opt {
+            internal.children.push(extra);
+            internal.summaries.push(extra_m);
+        }
+    }
+    split_internal_if_overflow(internal)
+}
+
+/// Prepends `left_root` (of height `left_h < right_h`) onto the leftmost edge
+/// of `right_node`. Returns `(right_metrics, Some((new_left_sibling, left_m)))`
+/// if `right_node` split.
+fn prepend_left_subtree(
+    right_node: &mut Arc<Node>,
+    right_h: usize,
+    left_root: Arc<Node>,
+    left_m: Metrics,
+    left_h: usize,
+) -> (Metrics, Option<(Arc<Node>, Metrics)>) {
+    let internal = match Arc::make_mut(right_node) {
+        Node::Internal(x) => x,
+        Node::Leaf(_) => unreachable!(),
+    };
+    if left_h == 0 && right_h == 1 {
+        internal.children.insert(0, left_root);
+        internal.summaries.insert(0, left_m);
+    } else if right_h == left_h {
+        let l_int = match Arc::unwrap_or_clone(left_root) {
+            Node::Internal(x) => x,
+            Node::Leaf(_) => unreachable!(),
+        };
+        let mut new_children = l_int.children;
+        let mut new_summaries = l_int.summaries;
+        new_children.extend(internal.children.drain(..));
+        new_summaries.extend(internal.summaries.drain(..));
+        internal.children = new_children;
+        internal.summaries = new_summaries;
+    } else {
+        let (child_m, split_opt) = prepend_left_subtree(
+            &mut internal.children[0],
+            right_h - 1,
+            left_root,
+            left_m,
+            left_h,
+        );
+        internal.summaries[0] = child_m;
+        if let Some((extra_left, extra_m)) = split_opt {
+            internal.children.insert(0, extra_left);
+            internal.summaries.insert(0, extra_m);
+        }
+    }
+    if internal.children.len() <= MAX_CHILDREN {
+        return (internal.total_metrics(), None);
+    }
+    let mid = internal.children.len() / 2;
+    let right_children = internal.children.split_off(mid);
+    let right_summaries = internal.summaries.split_off(mid);
+    let left_children = std::mem::replace(&mut internal.children, right_children);
+    let left_summaries = std::mem::replace(&mut internal.summaries, right_summaries);
+    let left_sibling = InternalNode {
+        children: left_children,
+        summaries: left_summaries,
+    };
+    let lm = left_sibling.total_metrics();
+    let rm = internal.total_metrics();
+    (rm, Some((Arc::new(Node::Internal(left_sibling)), lm)))
+}
+
+fn split_internal_if_overflow(
+    internal: &mut InternalNode,
+) -> (Metrics, Option<(Arc<Node>, Metrics)>) {
+    if internal.children.len() <= MAX_CHILDREN {
+        return (internal.total_metrics(), None);
+    }
+    let mid = internal.children.len() / 2;
+    let right_children = internal.children.split_off(mid);
+    let right_summaries = internal.summaries.split_off(mid);
+    let lm = internal.total_metrics();
+    let right_node = InternalNode {
+        children: right_children,
+        summaries: right_summaries,
+    };
+    let rm = right_node.total_metrics();
+    (lm, Some((Arc::new(Node::Internal(right_node)), rm)))
+}
+
+// ---------------------------------------------------------------------------
+// Read-only B-tree queries (shared by Rope and RopeSlice)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn node_byte_at(mut node: &Node, mut byte_idx: usize) -> u8 {
+    loop {
+        match node {
+            Node::Leaf(s) => return s.as_bytes()[byte_idx],
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].bytes <= byte_idx {
+                    byte_idx -= internal.summaries[i].bytes;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+pub(crate) fn node_char_at(mut node: &Node, mut char_idx: usize) -> char {
+    loop {
+        match node {
+            Node::Leaf(s) => return str_get_char(s.as_str(), char_idx).unwrap(),
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].chars <= char_idx {
+                    char_idx -= internal.summaries[i].chars;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+pub(crate) fn node_byte_to_char(mut node: &Node, mut byte_idx: usize) -> usize {
+    let mut acc_chars: usize = 0;
+    loop {
+        match node {
+            Node::Leaf(s) => return acc_chars + str_byte_to_char(s.as_str(), byte_idx),
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].bytes < byte_idx {
+                    byte_idx -= internal.summaries[i].bytes;
+                    acc_chars += internal.summaries[i].chars;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+pub(crate) fn node_char_to_byte(mut node: &Node, mut char_idx: usize) -> usize {
+    let mut acc_bytes: usize = 0;
+    loop {
+        match node {
+            Node::Leaf(s) => return acc_bytes + str_char_to_byte(s.as_str(), char_idx),
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].chars < char_idx {
+                    char_idx -= internal.summaries[i].chars;
+                    acc_bytes += internal.summaries[i].bytes;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+pub(crate) fn node_byte_to_line(mut node: &Node, mut byte_idx: usize) -> usize {
+    let mut acc_lines: usize = 0;
+    loop {
+        match node {
+            Node::Leaf(s) => return acc_lines + str_byte_to_line(s.as_str(), byte_idx),
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].bytes < byte_idx {
+                    byte_idx -= internal.summaries[i].bytes;
+                    acc_lines += internal.summaries[i].lines;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+pub(crate) fn node_char_to_line(mut node: &Node, mut char_idx: usize) -> usize {
+    let mut acc_lines: usize = 0;
+    loop {
+        match node {
+            Node::Leaf(s) => return acc_lines + str_char_to_line(s.as_str(), char_idx),
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].chars < char_idx {
+                    char_idx -= internal.summaries[i].chars;
+                    acc_lines += internal.summaries[i].lines;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+pub(crate) fn node_line_to_byte(mut node: &Node, mut line_idx: usize) -> usize {
+    if line_idx == 0 {
+        return 0;
+    }
+    let mut acc_bytes: usize = 0;
+    loop {
+        match node {
+            Node::Leaf(s) => return acc_bytes + str_line_to_byte(s.as_str(), line_idx),
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].lines < line_idx {
+                    line_idx -= internal.summaries[i].lines;
+                    acc_bytes += internal.summaries[i].bytes;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+pub(crate) fn node_line_to_char(mut node: &Node, mut line_idx: usize) -> usize {
+    if line_idx == 0 {
+        return 0;
+    }
+    let mut acc_chars: usize = 0;
+    loop {
+        match node {
+            Node::Leaf(s) => return acc_chars + str_line_to_char(s.as_str(), line_idx),
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].lines < line_idx {
+                    line_idx -= internal.summaries[i].lines;
+                    acc_chars += internal.summaries[i].chars;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+/// Returns `(chunk, chunk_byte_idx, chunk_char_idx, chunk_line_idx)` for the
+/// leaf containing `byte_idx` (or the last leaf if `byte_idx == total_bytes`).
+pub(crate) fn node_chunk_at_byte<'a>(
+    mut node: &'a Node,
+    mut byte_idx: usize,
+) -> (&'a str, usize, usize, usize) {
+    let mut acc_bytes: usize = 0;
+    let mut acc_chars: usize = 0;
+    let mut acc_lines: usize = 0;
+    loop {
+        match node {
+            Node::Leaf(s) => return (s.as_str(), acc_bytes, acc_chars, acc_lines),
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].bytes <= byte_idx {
+                    let m = internal.summaries[i];
+                    byte_idx -= m.bytes;
+                    acc_bytes += m.bytes;
+                    acc_chars += m.chars;
+                    acc_lines += m.lines;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+/// Returns `(chunk, chunk_byte_idx, chunk_char_idx, chunk_line_idx)` for the
+/// leaf containing `char_idx` (or the last leaf if `char_idx == total_chars`).
+pub(crate) fn node_chunk_at_char<'a>(
+    mut node: &'a Node,
+    mut char_idx: usize,
+) -> (&'a str, usize, usize, usize) {
+    let mut acc_bytes: usize = 0;
+    let mut acc_chars: usize = 0;
+    let mut acc_lines: usize = 0;
+    loop {
+        match node {
+            Node::Leaf(s) => return (s.as_str(), acc_bytes, acc_chars, acc_lines),
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].chars <= char_idx {
+                    let m = internal.summaries[i];
+                    char_idx -= m.chars;
+                    acc_bytes += m.bytes;
+                    acc_chars += m.chars;
+                    acc_lines += m.lines;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+/// Returns `(chunk, chunk_byte_idx, chunk_char_idx, chunk_line_idx)` for the
+/// leaf containing the start of `line_idx` (or the last leaf if `line_idx` is
+/// past the final newline / at `len_lines()`).
+pub(crate) fn node_chunk_at_line<'a>(
+    node: &'a Node,
+    line_idx: usize,
+) -> (&'a str, usize, usize, usize) {
+    let b = node_line_to_byte(node, line_idx);
+    node_chunk_at_byte(node, b)
+}
+
+/// Returns `true` if `byte_idx` is a valid UTF-8 character boundary within
+/// `node`.
+pub(crate) fn node_is_char_boundary(node: &Node, byte_idx: usize, total_bytes: usize) -> bool {
+    if byte_idx == 0 || byte_idx == total_bytes {
+        return true;
+    }
+    if byte_idx > total_bytes {
+        return false;
+    }
+    (node_byte_at(node, byte_idx) & 0xC0) != 0x80
+}
+
+/// Returns `true` if `byte_idx` splits a `\r\n` sequence inside `node`.
+pub(crate) fn node_is_crlf_split_at(node: &Node, byte_idx: usize, total_bytes: usize) -> bool {
+    byte_idx > 0
+        && byte_idx < total_bytes
+        && node_byte_at(node, byte_idx - 1) == b'\r'
+        && node_byte_at(node, byte_idx) == b'\n'
+}
+
+/// Descends to the lowest subtree completely enclosing
+/// `[start_byte..end_byte]`, returning `(subtree, rel_start_byte, rel_end_byte,
+/// subtree_total_bytes)`.
+pub(crate) fn node_narrow_to_range<'a>(
+    mut node: &'a Node,
+    mut start_byte: usize,
+    mut end_byte: usize,
+    mut total_bytes: usize,
+) -> (&'a Node, usize, usize, usize) {
+    loop {
+        match node {
+            Node::Leaf(_) => return (node, start_byte, end_byte, total_bytes),
+            Node::Internal(internal) => {
+                let mut acc: usize = 0;
+                let mut found: Option<(usize, usize, usize)> = None;
+                for i in 0..internal.children.len() {
+                    let cb = internal.summaries[i].bytes;
+                    if start_byte >= acc && end_byte <= acc + cb {
+                        found = Some((i, acc, cb));
+                        break;
+                    }
+                    acc += cb;
+                }
+                match found {
+                    Some((i, child_start, child_bytes)) => {
+                        node = &internal.children[i];
+                        start_byte -= child_start;
+                        end_byte -= child_start;
+                        total_bytes = child_bytes;
+                    }
+                    None => return (node, start_byte, end_byte, total_bytes),
+                }
+            }
+        }
+    }
+}
