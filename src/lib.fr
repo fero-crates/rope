@@ -1,20 +1,21 @@
+#![deny(missing_docs)]
+
 //! A zero-dependency, copy-on-write B-tree rope text buffer for Fero.
 //!
 //! [`Rope`] stores UTF-8 text in a balanced B-tree of small leaf chunks (up to
 //! 1 KiB each) connected by reference-counted (`Arc`) internal nodes. This
 //! gives:
 //!
-//! - **`O(1)` cloning** via structural sharing, with copy-on-write path copying
-//!   on mutation (ideal for undo/redo history snapshots and background
-//!   threads).
-//! - **`O(log n)` editing**: [`Rope::insert`], [`Rope::insert_char`],
-//!   [`Rope::remove`], [`Rope::append`], and [`Rope::split_off`].
-//! - **`O(log n)` index conversions** between UTF-8 byte offsets, Unicode
-//!   scalar (`char`) indices, and 0-based line numbers (`\n`, `\r\n` counted as
-//!   one break, and standalone `\r` counted as one break).
+//! - **`O(1)` cloning** via structural sharing, with copy-on-write path copying on mutation (ideal
+//!   for undo/redo history snapshots and background threads).
+//! - **`O(log n)` editing**: [`Rope::insert`], [`Rope::insert_char`], [`Rope::remove`],
+//!   [`Rope::append`], and [`Rope::split_off`].
+//! - **`O(log n)` index conversions** between UTF-8 byte offsets, Unicode scalar (`char`) indices,
+//!   and 0-based line numbers (`\n`, `\r\n` counted as one break, and standalone `\r` counted as
+//!   one break).
 //! - **`O(n)` bulk construction** via [`Rope::from_str`].
-//! - **Zero-copy slicing and iteration** via [`RopeSlice`], [`Chunks`],
-//!   [`Lines`], [`Chars`], and [`Bytes`].
+//! - **Zero-copy slicing and iteration** via [`RopeSlice`], [`Chunks`], [`Lines`], [`Chars`], and
+//!   [`Bytes`].
 //!
 //! # Quick Start
 //!

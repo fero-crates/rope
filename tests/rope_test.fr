@@ -339,8 +339,8 @@ fn test_crlf_across_chunk_boundaries() {
         assert_eq!(r.line(1).len_bytes(), 1100);
     }
 
-    // 2. Construct two chunks where chunk 0 ends with '\r', then insert '\n' at
-    //    the exact chunk boundary!
+    // 2. Construct two chunks where chunk 0 ends with '\r', then insert '\n' at the exact chunk
+    //    boundary!
     let mut s = String::new();
     for _ in 0..767 {
         s.push('x');
@@ -394,8 +394,7 @@ fn test_crlf_across_chunk_boundaries() {
     assert_eq!(left, exp2);
     assert_eq!(left.len_lines(), 2);
 
-    // 5. Append a small rope starting with '\n' onto a multi-chunk rope ending
-    //    with '\r'.
+    // 5. Append a small rope starting with '\n' onto a multi-chunk rope ending with '\r'.
     let mut big_cr = String::new();
     for _ in 0..3000 {
         big_cr.push('k');
@@ -406,8 +405,7 @@ fn test_crlf_across_chunk_boundaries() {
     r3.assert_invariants();
     assert_eq!(r3.len_lines(), 2);
 
-    // 6. Append a multi-chunk rope starting with '\n' onto a multi-chunk rope
-    //    ending with '\r'.
+    // 6. Append a multi-chunk rope starting with '\n' onto a multi-chunk rope ending with '\r'.
     let mut r4 = Rope::from_str(big_cr.as_str());
     let mut big_lf = String::from("\n");
     for _ in 0..3000 {
