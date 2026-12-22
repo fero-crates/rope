@@ -439,13 +439,11 @@ impl Tree {
             let h = left.height;
             let mut l_node = Arc::unwrap_or_clone(left.root);
             let r_node = Arc::unwrap_or_clone(right.root);
-            let l_int = match &mut l_node {
-                Node::Internal(x) => x,
-                Node::Leaf(_) => unreachable!(),
+            let Node::Internal(l_int) = &mut l_node else {
+                unreachable!();
             };
-            let r_int = match r_node {
-                Node::Internal(x) => x,
-                Node::Leaf(_) => unreachable!(),
+            let Node::Internal(r_int) = r_node else {
+                unreachable!();
             };
             let sum_children = l_int.children.len() + r_int.children.len();
             if sum_children <= MAX_CHILDREN {
@@ -782,9 +780,8 @@ fn rebalance_child_leaf(internal: &mut InternalNode, idx: usize) {
             Node::Leaf(s) => s.as_str(),
             Node::Internal(_) => unreachable!(),
         };
-        let left_leaf = match Arc::make_mut(&mut internal.children[left_i]) {
-            Node::Leaf(s) => s,
-            Node::Internal(_) => unreachable!(),
+        let Node::Leaf(left_leaf) = Arc::make_mut(&mut internal.children[left_i]) else {
+            unreachable!();
         };
         left_leaf.push_str(right_str);
         internal.summaries[left_i] = Metrics::of_str(left_leaf.as_str());
@@ -828,13 +825,11 @@ fn rebalance_child_internal(internal: &mut InternalNode, idx: usize) {
     if total <= MAX_CHILDREN {
         let right_arc = internal.children.remove(right_i);
         let right_m = internal.summaries.remove(right_i);
-        let right_int = match Arc::unwrap_or_clone(right_arc) {
-            Node::Internal(c) => c,
-            Node::Leaf(_) => unreachable!(),
+        let Node::Internal(right_int) = Arc::unwrap_or_clone(right_arc) else {
+            unreachable!();
         };
-        let left_int = match Arc::make_mut(&mut internal.children[left_i]) {
-            Node::Internal(c) => c,
-            Node::Leaf(_) => unreachable!(),
+        let Node::Internal(left_int) = Arc::make_mut(&mut internal.children[left_i]) else {
+            unreachable!();
         };
         left_int.children.extend(right_int.children);
         left_int.summaries.extend(right_int.summaries);
@@ -993,17 +988,15 @@ fn append_right_subtree(
     right_m: Metrics,
     right_h: usize,
 ) -> (Metrics, Option<(Arc<Node>, Metrics)>) {
-    let internal = match Arc::make_mut(left_node) {
-        Node::Internal(x) => x,
-        Node::Leaf(_) => unreachable!(),
+    let Node::Internal(internal) = Arc::make_mut(left_node) else {
+        unreachable!();
     };
     if right_h == 0 && left_h == 1 {
         internal.children.push(right_root);
         internal.summaries.push(right_m);
     } else if left_h == right_h {
-        let r_int = match Arc::unwrap_or_clone(right_root) {
-            Node::Internal(x) => x,
-            Node::Leaf(_) => unreachable!(),
+        let Node::Internal(r_int) = Arc::unwrap_or_clone(right_root) else {
+            unreachable!();
         };
         internal.children.extend(r_int.children);
         internal.summaries.extend(r_int.summaries);
@@ -1035,17 +1028,15 @@ fn prepend_left_subtree(
     left_m: Metrics,
     left_h: usize,
 ) -> (Metrics, Option<(Arc<Node>, Metrics)>) {
-    let internal = match Arc::make_mut(right_node) {
-        Node::Internal(x) => x,
-        Node::Leaf(_) => unreachable!(),
+    let Node::Internal(internal) = Arc::make_mut(right_node) else {
+        unreachable!();
     };
     if left_h == 0 && right_h == 1 {
         internal.children.insert(0, left_root);
         internal.summaries.insert(0, left_m);
     } else if right_h == left_h {
-        let l_int = match Arc::unwrap_or_clone(left_root) {
-            Node::Internal(x) => x,
-            Node::Leaf(_) => unreachable!(),
+        let Node::Internal(l_int) = Arc::unwrap_or_clone(left_root) else {
+            unreachable!();
         };
         let mut new_children = l_int.children;
         let mut new_summaries = l_int.summaries;
