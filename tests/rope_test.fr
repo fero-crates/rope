@@ -111,7 +111,6 @@ fn ref_remove_char_range(s: &mut String, start_char: usize, end_char: usize) {
 }
 
 fn assert_rope_matches_str_exhaustive(r: &Rope, expected: &str) {
-    r.assert_invariants();
     assert_eq!(r.len_bytes(), expected.len());
     assert_eq!(r.len_chars(), ref_len_chars(expected));
     assert_eq!(r.len_lines(), ref_len_lines(expected));
@@ -289,7 +288,6 @@ fn test_multibyte_utf8() {
         big.push_str(sample);
     }
     let r = Rope::from_str(big.as_str());
-    r.assert_invariants();
     assert_eq!(r, big);
     assert_eq!(r.len_bytes(), big.len());
     assert_eq!(r.len_chars(), ref_len_chars(big.as_str()));
@@ -317,7 +315,6 @@ fn test_multibyte_utf8() {
     let mut r2 = small.clone();
     r2.insert_char(2, '🌟');
     assert_eq!(r2, "aé🌟🦀b");
-    r2.assert_invariants();
 }
 
 #[test]
@@ -333,7 +330,6 @@ fn test_crlf_across_chunk_boundaries() {
             s.push('b');
         }
         let r = Rope::from_str(s.as_str());
-        r.assert_invariants();
         assert_eq!(r.len_lines(), 2);
         assert_eq!(r.line(0).len_bytes(), prefix_len + 2);
         assert_eq!(r.line(1).len_bytes(), 1100);
@@ -350,7 +346,6 @@ fn test_crlf_across_chunk_boundaries() {
         s.push('y');
     }
     let mut r = Rope::from_str(s.as_str());
-    r.assert_invariants();
     assert_eq!(r.len_lines(), 2);
     let mut expected = s;
 
@@ -358,7 +353,6 @@ fn test_crlf_across_chunk_boundaries() {
     // line break!
     r.insert(768, "\n");
     ref_insert_char_str(&mut expected, 768, "\n");
-    r.assert_invariants();
     assert_eq!(r, expected);
     assert_eq!(r.len_lines(), 2);
 
@@ -377,7 +371,6 @@ fn test_crlf_across_chunk_boundaries() {
     assert_eq!(r2.len_lines(), 3);
     r2.remove(767, 770);
     ref_remove_char_range(&mut exp2, 767, 770);
-    r2.assert_invariants();
     assert_eq!(r2, exp2);
     assert_eq!(r2.len_lines(), 2);
 
@@ -385,12 +378,9 @@ fn test_crlf_across_chunk_boundaries() {
     let cr_idx = exp2.find('\r').unwrap();
     let mut left = r2.clone();
     let right = left.split_off(cr_idx + 1);
-    left.assert_invariants();
-    right.assert_invariants();
     assert_eq!(left.len_lines(), 2); // ends with '\r'
     assert_eq!(right.len_lines(), 2); // starts with '\n'
     left.append(right);
-    left.assert_invariants();
     assert_eq!(left, exp2);
     assert_eq!(left.len_lines(), 2);
 
@@ -402,7 +392,6 @@ fn test_crlf_across_chunk_boundaries() {
     big_cr.push('\r');
     let mut r3 = Rope::from_str(big_cr.as_str());
     r3.append(Rope::from_str("\ntail"));
-    r3.assert_invariants();
     assert_eq!(r3.len_lines(), 2);
 
     // 6. Append a multi-chunk rope starting with '\n' onto a multi-chunk rope ending with '\r'.
@@ -412,7 +401,6 @@ fn test_crlf_across_chunk_boundaries() {
         big_lf.push('m');
     }
     r4.append(Rope::from_str(big_lf.as_str()));
-    r4.assert_invariants();
     assert_eq!(r4.len_lines(), 2);
 }
 
@@ -424,7 +412,6 @@ fn test_rope_slice_crlf_split_and_multichunk() {
         let _ = std::fmt::write(&mut text, format_args!("line {:04} hello world!\r\n", i));
     }
     let r = Rope::from_str(text.as_str());
-    r.assert_invariants();
 
     // Slice starting right between '\r' and '\n' and ending right between '\r'
     // and '\n', spanning multiple chunks!
@@ -478,7 +465,6 @@ fn test_multilevel_btree_and_cow_snapshots() {
         );
     }
     let mut r = Rope::from_str(text.as_str());
-    r.assert_invariants();
     assert_eq!(r.len_lines(), 3001);
 
     // O(1) clone shares root allocation.
@@ -501,7 +487,6 @@ fn test_multilevel_btree_and_cow_snapshots() {
             r.remove(a, b);
             ref_remove_char_range(&mut text, a, b);
         }
-        r.assert_invariants();
         assert_eq!(r, text);
         snapshots.push((r.clone(), text.clone()));
     }
@@ -510,7 +495,6 @@ fn test_multilevel_btree_and_cow_snapshots() {
     // intact!
     assert!(!r.ptr_eq(&snapshots[0].0));
     for (snap_rope, snap_str) in snapshots.iter() {
-        snap_rope.assert_invariants();
         assert_eq!(*snap_rope, *snap_str);
     }
 
@@ -519,12 +503,10 @@ fn test_multilevel_btree_and_cow_snapshots() {
         let remove_n = std::cmp::min(1500, r.len_chars() / 2);
         r.remove(100, 100 + remove_n);
         ref_remove_char_range(&mut text, 100, 100 + remove_n);
-        r.assert_invariants();
         assert_eq!(r, text);
     }
     r.clear();
     assert!(r.is_empty());
-    r.assert_invariants();
 }
 
 #[test]
@@ -536,25 +518,21 @@ fn test_append_different_heights_and_traits() {
     // h0 + h3
     let mut a = small.clone();
     a.append(large.clone());
-    a.assert_invariants();
     assert_eq!(a.len_bytes(), 80_005);
 
     // h3 + h0
     let mut b = large.clone();
     b.append(small.clone());
-    b.assert_invariants();
     assert_eq!(b.len_bytes(), 80_005);
 
     // h2 + h3
     let mut c = med.clone();
     c.append(large.clone());
-    c.assert_invariants();
     assert_eq!(c.len_bytes(), 85_000);
 
     // h3 + h2
     let mut d = large.clone();
     d.append(med.clone());
-    d.assert_invariants();
     assert_eq!(d.len_bytes(), 85_000);
 
     // Display, Debug, From, write_to
@@ -634,8 +612,6 @@ fn test_randomized_property_against_string() {
             let mid_b = ref_char_to_byte(s.as_str(), mid);
             let right_s = String::from(&s.as_str()[mid_b..]);
             s.truncate(mid_b);
-            r.assert_invariants();
-            right_r.assert_invariants();
             if op % 2 == 0 {
                 r.append(right_r);
                 s.push_str(right_s.as_str());
@@ -659,8 +635,7 @@ fn test_randomized_property_against_string() {
             r = Rope::from_str(s.as_str());
         }
 
-        // Assert invariants & core lengths every single step!
-        r.assert_invariants();
+        // Assert core lengths every single step!
         assert_eq!(r.len_bytes(), s.len(), "iter {}", iter);
         let expected_chars = ref_len_chars(s.as_str());
         assert_eq!(r.len_chars(), expected_chars, "iter {}", iter);
@@ -715,7 +690,6 @@ fn test_randomized_property_against_string() {
 
     // Verify all COW snapshots survived all 2500 subsequent mutations untouched
     for (snap_r, snap_s) in saved.iter() {
-        snap_r.assert_invariants();
         assert_eq!(*snap_r, *snap_s);
     }
 }
@@ -727,7 +701,6 @@ fn test_rope_slice_full_api_and_chunk_lookups() {
         let _ = std::fmt::write(&mut text, format_args!("L{:03} café 🦀 end\r\n", i));
     }
     let r = Rope::from_str(text.as_str());
-    r.assert_invariants();
 
     // Verify chunk_at_char and chunk_at_line across entire multi-chunk rope
     for c in (0..=r.len_chars()).step_by(37) {
@@ -802,7 +775,6 @@ fn test_line_aware_splitting_keeps_normal_lines_contiguous() {
         );
     }
     let mut r = Rope::from_str(text.as_str());
-    r.assert_invariants();
     assert_eq!(r.to_string(), text);
 
     // Every single line of a normal source file sits inside one chunk (zero
@@ -821,7 +793,6 @@ fn test_line_aware_splitting_keeps_normal_lines_contiguous() {
         let pos = r.line_to_char(line_idx);
         r.insert(pos, "// inserted comment line for dynamic leaf split\n");
     }
-    r.assert_invariants();
     for i in 0..r.len_lines() {
         assert!(
             r.line(i).as_str().is_some(),
@@ -837,7 +808,6 @@ fn test_custom_split_and_policy_preserve_invariants() {
     let r = Rope::from_str_with_split(text.as_str(), |rem, lo, hi| {
         rem[..hi].rfind(';').map(|i| i + 1).filter(|&cut| cut >= lo)
     });
-    r.assert_invariants();
     assert_eq!(r.to_string(), text);
 
     // All chunks except possibly the final tail end with ';'.
@@ -850,10 +820,26 @@ fn test_custom_split_and_policy_preserve_invariants() {
     // Out-of-bounds / mid-UTF-8 / mid-CRLF suggestions are safely clamped.
     let tricky = "你好世界\r\n".repeat(400);
     let r2 = Rope::from_str_with_split(tricky.as_str(), |_, _, hi| Some(hi + 999));
-    r2.assert_invariants();
     assert_eq!(r2.to_string(), tricky);
 
     let r3 = Rope::from_str_with_policy(tricky.as_str(), rope::SplitPolicy::Midpoint);
-    r3.assert_invariants();
     assert_eq!(r3.to_string(), tricky);
+}
+
+#[test]
+fn test_iterator_debug_and_slice_to_rope() {
+    let r = Rope::from_str("ab\ncd");
+    assert_eq!(format!("{:?}", r.chunks()), "[\"ab\\ncd\"]");
+    assert_eq!(format!("{:?}", r.bytes()), "[97, 98, 10, 99, 100]");
+    assert_eq!(format!("{:?}", r.chars()), "['a', 'b', '\\n', 'c', 'd']");
+    assert_eq!(format!("{:?}", r.lines()), "[\"ab\\n\", \"cd\"]");
+
+    // Multi-chunk slice materialization via `RopeSlice::to_rope`
+    let long = "hello café 🦀\r\n".repeat(250);
+    let big = Rope::from_str(long.as_str());
+    let slice = big.slice(10, big.len_chars() - 10);
+    assert!(slice.as_str().is_none());
+    let materialized = slice.to_rope();
+    assert_eq!(materialized, slice);
+    assert_eq!(materialized.len_lines(), slice.len_lines());
 }

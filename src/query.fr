@@ -1,0 +1,290 @@
+//! Read-only B-tree queries shared by [`crate::Rope`] and
+//! [`crate::RopeSlice`].
+
+use crate::{
+    metrics::{
+        str_byte_to_char, str_byte_to_line, str_char_to_byte, str_char_to_line, str_get_char,
+        str_line_to_byte, str_line_to_char,
+    },
+    tree::Node,
+};
+
+pub(crate) fn node_byte_at(mut node: &Node, mut byte_idx: usize) -> u8 {
+    loop {
+        match node {
+            Node::Leaf(s) => return s.as_bytes()[byte_idx],
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].bytes <= byte_idx {
+                    byte_idx -= internal.summaries[i].bytes;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+pub(crate) fn node_char_at(mut node: &Node, mut char_idx: usize) -> char {
+    loop {
+        match node {
+            Node::Leaf(s) => return str_get_char(s.as_str(), char_idx).unwrap(),
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].chars <= char_idx {
+                    char_idx -= internal.summaries[i].chars;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+pub(crate) fn node_byte_to_char(mut node: &Node, mut byte_idx: usize) -> usize {
+    let mut acc_chars: usize = 0;
+    loop {
+        match node {
+            Node::Leaf(s) => return acc_chars + str_byte_to_char(s.as_str(), byte_idx),
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].bytes < byte_idx {
+                    byte_idx -= internal.summaries[i].bytes;
+                    acc_chars += internal.summaries[i].chars;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+pub(crate) fn node_char_to_byte(mut node: &Node, mut char_idx: usize) -> usize {
+    let mut acc_bytes: usize = 0;
+    loop {
+        match node {
+            Node::Leaf(s) => return acc_bytes + str_char_to_byte(s.as_str(), char_idx),
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].chars < char_idx {
+                    char_idx -= internal.summaries[i].chars;
+                    acc_bytes += internal.summaries[i].bytes;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+pub(crate) fn node_byte_to_line(mut node: &Node, mut byte_idx: usize) -> usize {
+    let mut acc_lines: usize = 0;
+    loop {
+        match node {
+            Node::Leaf(s) => return acc_lines + str_byte_to_line(s.as_str(), byte_idx),
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].bytes < byte_idx {
+                    byte_idx -= internal.summaries[i].bytes;
+                    acc_lines += internal.summaries[i].lines;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+pub(crate) fn node_char_to_line(mut node: &Node, mut char_idx: usize) -> usize {
+    let mut acc_lines: usize = 0;
+    loop {
+        match node {
+            Node::Leaf(s) => return acc_lines + str_char_to_line(s.as_str(), char_idx),
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].chars < char_idx {
+                    char_idx -= internal.summaries[i].chars;
+                    acc_lines += internal.summaries[i].lines;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+pub(crate) fn node_line_to_byte(mut node: &Node, mut line_idx: usize) -> usize {
+    if line_idx == 0 {
+        return 0;
+    }
+    let mut acc_bytes: usize = 0;
+    loop {
+        match node {
+            Node::Leaf(s) => return acc_bytes + str_line_to_byte(s.as_str(), line_idx),
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].lines < line_idx {
+                    line_idx -= internal.summaries[i].lines;
+                    acc_bytes += internal.summaries[i].bytes;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+pub(crate) fn node_line_to_char(mut node: &Node, mut line_idx: usize) -> usize {
+    if line_idx == 0 {
+        return 0;
+    }
+    let mut acc_chars: usize = 0;
+    loop {
+        match node {
+            Node::Leaf(s) => return acc_chars + str_line_to_char(s.as_str(), line_idx),
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].lines < line_idx {
+                    line_idx -= internal.summaries[i].lines;
+                    acc_chars += internal.summaries[i].chars;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+/// Returns `(chunk, chunk_byte_idx, chunk_char_idx, chunk_line_idx)` for the
+/// leaf containing `byte_idx` (or the last leaf if `byte_idx == total_bytes`).
+pub(crate) fn node_chunk_at_byte<'a>(
+    mut node: &'a Node,
+    mut byte_idx: usize,
+) -> (&'a str, usize, usize, usize) {
+    let mut acc_bytes: usize = 0;
+    let mut acc_chars: usize = 0;
+    let mut acc_lines: usize = 0;
+    loop {
+        match node {
+            Node::Leaf(s) => return (s.as_str(), acc_bytes, acc_chars, acc_lines),
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].bytes <= byte_idx {
+                    let m = internal.summaries[i];
+                    byte_idx -= m.bytes;
+                    acc_bytes += m.bytes;
+                    acc_chars += m.chars;
+                    acc_lines += m.lines;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+/// Returns `(chunk, chunk_byte_idx, chunk_char_idx, chunk_line_idx)` for the
+/// leaf containing `char_idx` (or the last leaf if `char_idx == total_chars`).
+pub(crate) fn node_chunk_at_char<'a>(
+    mut node: &'a Node,
+    mut char_idx: usize,
+) -> (&'a str, usize, usize, usize) {
+    let mut acc_bytes: usize = 0;
+    let mut acc_chars: usize = 0;
+    let mut acc_lines: usize = 0;
+    loop {
+        match node {
+            Node::Leaf(s) => return (s.as_str(), acc_bytes, acc_chars, acc_lines),
+            Node::Internal(internal) => {
+                let mut i: usize = 0;
+                let last = internal.children.len() - 1;
+                while i < last && internal.summaries[i].chars <= char_idx {
+                    let m = internal.summaries[i];
+                    char_idx -= m.chars;
+                    acc_bytes += m.bytes;
+                    acc_chars += m.chars;
+                    acc_lines += m.lines;
+                    i += 1;
+                }
+                node = &internal.children[i];
+            }
+        }
+    }
+}
+
+/// Returns `(chunk, chunk_byte_idx, chunk_char_idx, chunk_line_idx)` for the
+/// leaf containing the start of `line_idx` (or the last leaf if `line_idx` is
+/// past the final newline / at `len_lines()`).
+pub(crate) fn node_chunk_at_line<'a>(
+    node: &'a Node,
+    line_idx: usize,
+) -> (&'a str, usize, usize, usize) {
+    let b = node_line_to_byte(node, line_idx);
+    node_chunk_at_byte(node, b)
+}
+
+/// Returns `true` if `byte_idx` is a valid UTF-8 character boundary within
+/// `node`.
+pub(crate) fn node_is_char_boundary(node: &Node, byte_idx: usize, total_bytes: usize) -> bool {
+    if byte_idx == 0 || byte_idx == total_bytes {
+        return true;
+    }
+    if byte_idx > total_bytes {
+        return false;
+    }
+    (node_byte_at(node, byte_idx) & 0xC0) != 0x80
+}
+
+/// Returns `true` if `byte_idx` splits a `\r\n` sequence inside `node`.
+pub(crate) fn node_is_crlf_split_at(node: &Node, byte_idx: usize, total_bytes: usize) -> bool {
+    byte_idx > 0
+        && byte_idx < total_bytes
+        && node_byte_at(node, byte_idx - 1) == b'\r'
+        && node_byte_at(node, byte_idx) == b'\n'
+}
+
+/// Descends to the lowest subtree completely enclosing
+/// `[start_byte..end_byte]`, returning `(subtree, rel_start_byte, rel_end_byte,
+/// subtree_total_bytes)`.
+pub(crate) fn node_narrow_to_range<'a>(
+    mut node: &'a Node,
+    mut start_byte: usize,
+    mut end_byte: usize,
+    mut total_bytes: usize,
+) -> (&'a Node, usize, usize, usize) {
+    loop {
+        match node {
+            Node::Leaf(_) => return (node, start_byte, end_byte, total_bytes),
+            Node::Internal(internal) => {
+                let mut acc: usize = 0;
+                let mut found: Option<(usize, usize, usize)> = None;
+                for i in 0..internal.children.len() {
+                    let cb = internal.summaries[i].bytes;
+                    if start_byte >= acc && end_byte <= acc + cb {
+                        found = Some((i, acc, cb));
+                        break;
+                    }
+                    acc += cb;
+                }
+                match found {
+                    Some((i, child_start, child_bytes)) => {
+                        node = &internal.children[i];
+                        start_byte -= child_start;
+                        end_byte -= child_start;
+                        total_bytes = child_bytes;
+                    }
+                    None => return (node, start_byte, end_byte, total_bytes),
+                }
+            }
+        }
+    }
+}

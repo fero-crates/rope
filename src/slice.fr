@@ -12,11 +12,12 @@ use crate::{
         Metrics, str_byte_to_char, str_byte_to_line, str_char_to_byte, str_char_to_line,
         str_get_char, str_line_to_byte, str_line_to_char,
     },
-    tree::{
-        Node, node_byte_at, node_byte_to_char, node_byte_to_line, node_char_at, node_char_to_byte,
+    query::{
+        node_byte_at, node_byte_to_char, node_byte_to_line, node_char_at, node_char_to_byte,
         node_char_to_line, node_chunk_at_byte, node_is_char_boundary, node_is_crlf_split_at,
         node_line_to_byte, node_line_to_char, node_narrow_to_range,
     },
+    tree::{Node, Tree},
 };
 
 #[derive(Clone, Copy)]
@@ -141,7 +142,11 @@ impl<'a> RopeSlice<'a> {
         }
     }
 
-    /// Returns the byte at `byte_idx`, panicking if out of bounds.
+    /// Returns the byte at `byte_idx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `byte_idx >= self.len_bytes()`.
     #[track_caller]
     pub fn byte(&self, byte_idx: usize) -> u8 {
         match self.get_byte(byte_idx) {
@@ -168,7 +173,11 @@ impl<'a> RopeSlice<'a> {
         }
     }
 
-    /// Returns the `char` at `char_idx`, panicking if out of bounds.
+    /// Returns the `char` at `char_idx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `char_idx >= self.len_chars()`.
     #[track_caller]
     pub fn char(&self, char_idx: usize) -> char {
         match self.get_char(char_idx) {
@@ -196,6 +205,10 @@ impl<'a> RopeSlice<'a> {
     }
 
     /// Converts a byte index (`0..=len_bytes()`) to its char index.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `byte_idx > self.len_bytes()`.
     #[track_caller]
     pub fn byte_to_char(&self, byte_idx: usize) -> usize {
         match self.try_byte_to_char(byte_idx) {
@@ -226,6 +239,10 @@ impl<'a> RopeSlice<'a> {
     }
 
     /// Converts a char index (`0..=len_chars()`) to its byte index.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `char_idx > self.len_chars()`.
     #[track_caller]
     pub fn char_to_byte(&self, char_idx: usize) -> usize {
         match self.try_char_to_byte(char_idx) {
@@ -256,6 +273,10 @@ impl<'a> RopeSlice<'a> {
     }
 
     /// Converts a byte index (`0..=len_bytes()`) to its 0-based line index.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `byte_idx > self.len_bytes()`.
     #[track_caller]
     pub fn byte_to_line(&self, byte_idx: usize) -> usize {
         match self.try_byte_to_line(byte_idx) {
@@ -289,6 +310,10 @@ impl<'a> RopeSlice<'a> {
     }
 
     /// Converts a char index (`0..=len_chars()`) to its 0-based line index.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `char_idx > self.len_chars()`.
     #[track_caller]
     pub fn char_to_line(&self, char_idx: usize) -> usize {
         match self.try_char_to_line(char_idx) {
@@ -323,6 +348,10 @@ impl<'a> RopeSlice<'a> {
 
     /// Converts a 0-based line index (`0..=len_lines()`) to its starting byte
     /// index.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `line_idx > self.len_lines()`.
     #[track_caller]
     pub fn line_to_byte(&self, line_idx: usize) -> usize {
         match self.try_line_to_byte(line_idx) {
@@ -366,6 +395,10 @@ impl<'a> RopeSlice<'a> {
 
     /// Converts a 0-based line index (`0..=len_lines()`) to its starting char
     /// index.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `line_idx > self.len_lines()`.
     #[track_caller]
     pub fn line_to_char(&self, line_idx: usize) -> usize {
         match self.try_line_to_char(line_idx) {
@@ -409,6 +442,8 @@ impl<'a> RopeSlice<'a> {
 
     /// Returns a sub-slice for the character range `start_char..end_char`.
     ///
+    /// # Panics
+    ///
     /// Panics if `start_char > end_char` or `end_char > self.len_chars()`.
     #[track_caller]
     pub fn slice(&self, start_char: usize, end_char: usize) -> RopeSlice<'a> {
@@ -434,6 +469,8 @@ impl<'a> RopeSlice<'a> {
     }
 
     /// Returns a sub-slice for the byte range `start_byte..end_byte`.
+    ///
+    /// # Panics
     ///
     /// Panics if `start_byte > end_byte`, `end_byte > self.len_bytes()`, or
     /// either bound is not on a UTF-8 character boundary.
@@ -481,7 +518,11 @@ impl<'a> RopeSlice<'a> {
     }
 
     /// Returns the 0-based line at `line_idx` (including its trailing line
-    /// break if present). Panics if `line_idx >= self.len_lines()`.
+    /// break if present).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `line_idx >= self.len_lines()`.
     #[track_caller]
     pub fn line(&self, line_idx: usize) -> RopeSlice<'a> {
         match self.get_line(line_idx) {
@@ -509,6 +550,10 @@ impl<'a> RopeSlice<'a> {
 
     /// Returns the chunk containing `byte_idx` together with its starting
     /// `(byte_idx, char_idx, line_idx)` relative to this slice.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `byte_idx > self.len_bytes()`.
     #[track_caller]
     pub fn chunk_at_byte(&self, byte_idx: usize) -> (&'a str, usize, usize, usize) {
         if byte_idx > self.metrics.bytes {
@@ -608,8 +653,7 @@ impl<'a> RopeSlice<'a> {
         match self.data {
             SliceData::Str(s) => Rope::from_str(s),
             SliceData::Tree { .. } => {
-                let s = self.to_string();
-                Rope::from_str(s.as_str())
+                Rope::from_tree(Tree::from_chunks(self.chunks(), self.metrics.bytes))
             }
         }
     }

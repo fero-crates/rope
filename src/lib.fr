@@ -36,6 +36,7 @@
 
 mod iter;
 mod metrics;
+mod query;
 mod slice;
 mod tree;
 
@@ -46,13 +47,14 @@ use std::{
 };
 
 pub use iter::{Bytes, Chars, Chunks, Lines};
+use query::{
+    node_byte_at, node_byte_to_char, node_byte_to_line, node_char_at, node_char_to_byte,
+    node_char_to_line, node_chunk_at_byte, node_chunk_at_char, node_chunk_at_line,
+    node_is_char_boundary, node_line_to_byte, node_line_to_char,
+};
 pub use slice::RopeSlice;
 use slice::chunks_eq;
-use tree::{
-    Node, Tree, node_byte_at, node_byte_to_char, node_byte_to_line, node_char_at,
-    node_char_to_byte, node_char_to_line, node_chunk_at_byte, node_chunk_at_char,
-    node_chunk_at_line, node_is_char_boundary, node_line_to_byte, node_line_to_char,
-};
+use tree::{Node, Tree};
 
 /// Leaf chunk split policy used during bulk construction of a [`Rope`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +80,10 @@ pub struct Rope {
 }
 
 impl Rope {
+    pub(crate) fn from_tree(tree: Tree) -> Rope {
+        Rope { tree }
+    }
+
     /// Creates an empty `Rope`.
     ///
     /// An empty rope has 0 bytes, 0 chars, and 1 (empty) line.
@@ -190,7 +196,11 @@ impl Rope {
     /// Inserts `text` at Unicode scalar index `char_idx`
     /// (`0..=self.len_chars()`).
     ///
+    /// # Panics
+    ///
     /// Panics if `char_idx > self.len_chars()`.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use rope::Rope;
@@ -214,17 +224,22 @@ impl Rope {
     /// Inserts a single Unicode scalar value `c` at `char_idx`
     /// (`0..=self.len_chars()`).
     ///
+    /// # Panics
+    ///
     /// Panics if `char_idx > self.len_chars()`.
     #[track_caller]
     pub fn insert_char(&mut self, char_idx: usize, c: char) {
-        let mut buf = String::with_capacity(4);
-        buf.push(c);
-        self.insert(char_idx, buf.as_str());
+        let mut buf = [0u8; 4];
+        self.insert(char_idx, c.encode_utf8(&mut buf));
     }
 
     /// Removes the character range `start_char..end_char`.
     ///
+    /// # Panics
+    ///
     /// Panics if `start_char > end_char` or `end_char > self.len_chars()`.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use rope::Rope;
@@ -271,7 +286,11 @@ impl Rope {
     /// `[0..char_idx]` in `self` and returning `[char_idx..]` as a new
     /// `Rope`.
     ///
+    /// # Panics
+    ///
     /// Panics if `char_idx > self.len_chars()`.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use rope::Rope;
@@ -303,8 +322,11 @@ impl Rope {
     // Element access (O(log n))
     // -----------------------------------------------------------------------
 
-    /// Returns the byte at `byte_idx`, panicking if `byte_idx >=
-    /// self.len_bytes()`.
+    /// Returns the byte at `byte_idx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `byte_idx >= self.len_bytes()`.
     #[track_caller]
     pub fn byte(&self, byte_idx: usize) -> u8 {
         match self.get_byte(byte_idx) {
@@ -327,8 +349,11 @@ impl Rope {
         Some(node_byte_at(&self.tree.root, byte_idx))
     }
 
-    /// Returns the Unicode scalar value at `char_idx`, panicking if
-    /// `char_idx >= self.len_chars()`.
+    /// Returns the Unicode scalar value at `char_idx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `char_idx >= self.len_chars()`.
     #[track_caller]
     pub fn char(&self, char_idx: usize) -> char {
         match self.get_char(char_idx) {
@@ -359,7 +384,11 @@ impl Rope {
     /// Converts a byte index (`0..=len_bytes()`) to its char index.
     ///
     /// If `byte_idx` falls inside a multi-byte UTF-8 character, returns the
-    /// char index of that character. Panics if `byte_idx > self.len_bytes()`.
+    /// char index of that character.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `byte_idx > self.len_bytes()`.
     #[track_caller]
     pub fn byte_to_char(&self, byte_idx: usize) -> usize {
         match self.try_byte_to_char(byte_idx) {
@@ -383,6 +412,8 @@ impl Rope {
     }
 
     /// Converts a char index (`0..=len_chars()`) to its UTF-8 byte index.
+    ///
+    /// # Panics
     ///
     /// Panics if `char_idx > self.len_chars()`.
     #[track_caller]
@@ -409,6 +440,8 @@ impl Rope {
 
     /// Converts a byte index (`0..=len_bytes()`) to its 0-based line index.
     ///
+    /// # Panics
+    ///
     /// Panics if `byte_idx > self.len_bytes()`.
     #[track_caller]
     pub fn byte_to_line(&self, byte_idx: usize) -> usize {
@@ -434,6 +467,8 @@ impl Rope {
 
     /// Converts a 0-based line index (`0..=len_lines()`) to its starting UTF-8
     /// byte index. `line_to_byte(self.len_lines())` returns `self.len_bytes()`.
+    ///
+    /// # Panics
     ///
     /// Panics if `line_idx > self.len_lines()`.
     #[track_caller]
@@ -463,6 +498,8 @@ impl Rope {
 
     /// Converts a char index (`0..=len_chars()`) to its 0-based line index.
     ///
+    /// # Panics
+    ///
     /// Panics if `char_idx > self.len_chars()`.
     #[track_caller]
     pub fn char_to_line(&self, char_idx: usize) -> usize {
@@ -488,6 +525,8 @@ impl Rope {
 
     /// Converts a 0-based line index (`0..=len_lines()`) to its starting char
     /// index. `line_to_char(self.len_lines())` returns `self.len_chars()`.
+    ///
+    /// # Panics
     ///
     /// Panics if `line_idx > self.len_lines()`.
     #[track_caller]
@@ -527,6 +566,8 @@ impl Rope {
     /// Returns a zero-copy [`RopeSlice`] for the character range
     /// `start_char..end_char`.
     ///
+    /// # Panics
+    ///
     /// Panics if `start_char > end_char` or `end_char > self.len_chars()`.
     #[track_caller]
     pub fn slice(&self, start_char: usize, end_char: usize) -> RopeSlice<'_> {
@@ -560,6 +601,8 @@ impl Rope {
 
     /// Returns a zero-copy [`RopeSlice`] for the byte range
     /// `start_byte..end_byte`.
+    ///
+    /// # Panics
     ///
     /// Panics if `start_byte > end_byte`, `end_byte > self.len_bytes()`, or
     /// either bound is not on a UTF-8 character boundary.
@@ -600,6 +643,8 @@ impl Rope {
     /// Returns the 0-based line at `line_idx` (including its trailing line
     /// break if present).
     ///
+    /// # Panics
+    ///
     /// Panics if `line_idx >= self.len_lines()`.
     #[track_caller]
     pub fn line(&self, line_idx: usize) -> RopeSlice<'_> {
@@ -635,7 +680,11 @@ impl Rope {
     /// starting `(byte_idx, char_idx, line_idx)`.
     ///
     /// Valid for `0..=self.len_bytes()`; when `byte_idx == self.len_bytes()`,
-    /// returns the final chunk. Panics if `byte_idx > self.len_bytes()`.
+    /// returns the final chunk.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `byte_idx > self.len_bytes()`.
     #[track_caller]
     pub fn chunk_at_byte(&self, byte_idx: usize) -> (&str, usize, usize, usize) {
         if byte_idx > self.len_bytes() {
@@ -652,7 +701,11 @@ impl Rope {
     /// starting `(byte_idx, char_idx, line_idx)`.
     ///
     /// Valid for `0..=self.len_chars()`; when `char_idx == self.len_chars()`,
-    /// returns the final chunk. Panics if `char_idx > self.len_chars()`.
+    /// returns the final chunk.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `char_idx > self.len_chars()`.
     #[track_caller]
     pub fn chunk_at_char(&self, char_idx: usize) -> (&str, usize, usize, usize) {
         if char_idx > self.len_chars() {
@@ -668,8 +721,11 @@ impl Rope {
     /// Returns the leaf chunk containing the start of `line_idx` together with
     /// the chunk's starting `(byte_idx, char_idx, line_idx)`.
     ///
-    /// Valid for `0..=self.len_lines()`. Panics if `line_idx >
-    /// self.len_lines()`.
+    /// Valid for `0..=self.len_lines()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `line_idx > self.len_lines()`.
     #[track_caller]
     pub fn chunk_at_line(&self, line_idx: usize) -> (&str, usize, usize, usize) {
         if line_idx > self.len_lines() {
@@ -733,12 +789,6 @@ impl Rope {
     /// Returns `true` if two ropes share the exact same root node allocation.
     pub fn ptr_eq(&self, other: &Rope) -> bool {
         Arc::ptr_eq(&self.tree.root, &other.tree.root)
-    }
-
-    /// Asserts internal B-tree, summary, and CRLF invariants. Used in tests.
-    #[doc(hidden)]
-    pub fn assert_invariants(&self) {
-        self.tree.assert_invariants();
     }
 }
 
@@ -840,5 +890,205 @@ impl PartialEq<Rope> for &str {
 impl PartialEq<Rope> for String {
     fn eq(&self, other: &Rope) -> bool {
         *other == *self.as_str()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng {
+        state: u64,
+    }
+
+    impl Rng {
+        fn new(seed: u64) -> Rng {
+            Rng { state: seed }
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.state = x;
+            x
+        }
+
+        fn gen_range(&mut self, max: usize) -> usize {
+            if max == 0 {
+                0
+            } else {
+                (self.next_u64() as usize) % max
+            }
+        }
+    }
+
+    #[test]
+    fn invariants_bulk_and_policies() {
+        let empty = Rope::new();
+        empty.tree.assert_invariants();
+
+        let tricky = "你好世界🦀\r\nline-two\n".repeat(300);
+        let r_line = Rope::from_str(tricky.as_str());
+        r_line.tree.assert_invariants();
+        assert_eq!(r_line, tricky);
+
+        let r_mid = Rope::from_str_with_policy(tricky.as_str(), SplitPolicy::Midpoint);
+        r_mid.tree.assert_invariants();
+        assert_eq!(r_mid, tricky);
+
+        let semi = "alpha;beta;gamma;".repeat(250);
+        let r_custom = Rope::from_str_with_split(semi.as_str(), |rem, lo, hi| {
+            rem[..hi].rfind(';').map(|i| i + 1).filter(|&cut| cut >= lo)
+        });
+        r_custom.tree.assert_invariants();
+        assert_eq!(r_custom, semi);
+    }
+
+    #[test]
+    fn invariants_crlf_seams_and_concat() {
+        for prefix_len in 500..1040 {
+            let mut s = String::with_capacity(prefix_len + 1200);
+            for _ in 0..prefix_len {
+                s.push('a');
+            }
+            s.push_str("\r\n");
+            for _ in 0..1100 {
+                s.push('b');
+            }
+            let r = Rope::from_str(s.as_str());
+            r.tree.assert_invariants();
+            assert_eq!(r.len_lines(), 2);
+        }
+
+        // Insert '\n' directly after a trailing '\r' at a chunk boundary.
+        let mut s = String::new();
+        for _ in 0..767 {
+            s.push('x');
+        }
+        s.push('\r');
+        for _ in 0..800 {
+            s.push('y');
+        }
+        let mut r = Rope::from_str(s.as_str());
+        r.insert_char(768, '\n');
+        r.tree.assert_invariants();
+        assert_eq!(r.len_lines(), 2);
+
+        // Split between '\r' and '\n', then append across different tree heights.
+        let mut left = r.clone();
+        let right = left.split_off(768);
+        left.tree.assert_invariants();
+        right.tree.assert_invariants();
+        left.append(right);
+        left.tree.assert_invariants();
+        assert_eq!(left.len_lines(), 2);
+
+        let small = Rope::from_str("short\r");
+        let large_text = format!("\n{}", "L".repeat(80_000));
+        let large = Rope::from_str(large_text.as_str());
+        let mut combined = small;
+        combined.append(large);
+        combined.tree.assert_invariants();
+        assert_eq!(combined.len_lines(), 2);
+    }
+
+    #[test]
+    fn invariants_slice_to_rope_streaming() {
+        let mut text = String::new();
+        for i in 0..300 {
+            let _ = std::fmt::write(&mut text, format_args!("row {:04} café 🦀\r\n", i));
+        }
+        let r = Rope::from_str(text.as_str());
+        r.tree.assert_invariants();
+
+        // Single-chunk slice -> to_rope
+        let s_single = r.line(0).to_rope();
+        s_single.tree.assert_invariants();
+        assert_eq!(s_single, r.line(0));
+
+        // Small multi-chunk slice straddling a chunk boundary (<= MAX_LEAF_BYTES)
+        let first_chunk_len = r.chunks().next().unwrap().len();
+        let cross_lo = text.as_str().floor_char_boundary(first_chunk_len - 10);
+        let cross_hi = text.as_str().ceil_char_boundary(first_chunk_len + 10);
+        let small_cross = r.byte_slice(cross_lo, cross_hi);
+        assert!(small_cross.as_str().is_none());
+        let small_rope = small_cross.to_rope();
+        small_rope.tree.assert_invariants();
+        assert_eq!(small_rope, small_cross);
+
+        // Large multi-chunk slice splitting CRLF at both ends
+        let first_cr = text.find('\r').unwrap();
+        let last_cr = text.rfind('\r').unwrap();
+        let big_slice = r.byte_slice(first_cr + 1, last_cr + 1);
+        assert!(big_slice.as_str().is_none());
+        let big_rope = big_slice.to_rope();
+        big_rope.tree.assert_invariants();
+        assert_eq!(big_rope, big_slice);
+        assert_eq!(big_rope.len_lines(), big_slice.len_lines());
+
+        // Boundary sizes around MAX_LEAF_BYTES and MAX_LEAF_BYTES + MIN_LEAF_BYTES
+        for target_bytes in [1024usize, 1025, 1408, 1409, 2500] {
+            let mut end = target_bytes;
+            while !text.as_str().is_char_boundary(end) {
+                end += 1;
+            }
+            let sl = r.byte_slice(0, end);
+            let mat = sl.to_rope();
+            mat.tree.assert_invariants();
+            assert_eq!(mat, sl);
+        }
+    }
+
+    #[test]
+    fn invariants_randomized_cow_edits() {
+        let snippets = [
+            "a",
+            "\n",
+            "\r",
+            "\r\n",
+            "你好",
+            "🦀",
+            "hello world\r\n",
+            "0123456789abcdef",
+        ];
+        let big_block = "The quick brown fox 🦊\r\n".repeat(40);
+        let mut rng = Rng::new(0x5EED_CAFE_1234_5678u64);
+        let mut r = Rope::new();
+        let mut snapshots: Vec<Rope> = Vec::new();
+
+        for _ in 0..800 {
+            let op = rng.gen_range(100);
+            let len_c = r.len_chars();
+            if op < 45 || len_c == 0 {
+                let pos = rng.gen_range(len_c + 1);
+                if op == 0 && r.len_bytes() < 30_000 {
+                    r.insert(pos, big_block.as_str());
+                } else if op == 1 {
+                    let chars = ['x', '\n', '\r', 'é', '中', '🦀'];
+                    r.insert_char(pos, chars[rng.gen_range(chars.len())]);
+                } else {
+                    r.insert(pos, snippets[rng.gen_range(snippets.len())]);
+                }
+            } else if op < 80 {
+                let a = rng.gen_range(len_c);
+                let span = 1 + rng.gen_range(std::cmp::min(len_c - a, 1200));
+                r.remove(a, a + span);
+            } else if op < 95 {
+                let mid = rng.gen_range(len_c + 1);
+                let right = r.split_off(mid);
+                r.tree.assert_invariants();
+                right.tree.assert_invariants();
+                r.append(right);
+            } else if snapshots.len() < 16 {
+                snapshots.push(r.clone());
+            }
+            r.tree.assert_invariants();
+        }
+
+        for snap in snapshots.iter() {
+            snap.tree.assert_invariants();
+        }
     }
 }

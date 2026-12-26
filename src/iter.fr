@@ -1,5 +1,7 @@
 //! Zero-copy iterators over a [`crate::Rope`] or [`crate::RopeSlice`].
 
+use std::fmt::{self, Debug, Formatter};
+
 use crate::{
     metrics::find_next_line_end,
     slice::RopeSlice,
@@ -298,5 +300,45 @@ impl<'a> Iterator for Lines<'a> {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<'a> Debug for Chunks<'a> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let mut list = f.debug_list();
+        for chunk in self.clone() {
+            list.entry(&chunk);
+        }
+        list.finish()
+    }
+}
+
+impl<'a> Debug for Bytes<'a> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let mut list = f.debug_list();
+        for b in self.clone() {
+            list.entry(&b);
+        }
+        list.finish()
+    }
+}
+
+impl<'a> Debug for Chars<'a> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let mut list = f.debug_list();
+        for c in self.clone() {
+            list.entry(&c);
+        }
+        list.finish()
+    }
+}
+
+impl<'a> Debug for Lines<'a> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let mut list = f.debug_list();
+        for line in self.clone() {
+            list.entry(&line);
+        }
+        list.finish()
     }
 }

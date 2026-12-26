@@ -1,0 +1,90 @@
+//! Editor text buffer example demonstrating `O(1)` copy-on-write undo/redo
+//! snapshots, zero-copy line viewport access, and streaming `Rope::write_to`.
+
+use rope::Rope;
+
+struct EditorBuffer {
+    current: Rope,
+    undo_stack: Vec<Rope>,
+    redo_stack: Vec<Rope>,
+}
+
+impl EditorBuffer {
+    fn new(initial: &str) -> EditorBuffer {
+        EditorBuffer {
+            current: Rope::from_str(initial),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    fn snapshot(&mut self) {
+        // O(1) Arc-backed structural clone.
+        self.undo_stack.push(self.current.clone());
+        self.redo_stack.clear();
+    }
+
+    fn insert(&mut self, char_idx: usize, text: &str) {
+        self.snapshot();
+        self.current.insert(char_idx, text);
+    }
+
+    fn undo(&mut self) -> bool {
+        match self.undo_stack.pop() {
+            Some(prev) => {
+                let cur = std::mem::replace(&mut self.current, prev);
+                self.redo_stack.push(cur);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn redo(&mut self) -> bool {
+        match self.redo_stack.pop() {
+            Some(next) => {
+                let cur = std::mem::replace(&mut self.current, next);
+                self.undo_stack.push(cur);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn print_viewport(&self, first_line: usize, count: usize) {
+        let end = std::cmp::min(first_line + count, self.current.len_lines());
+        for line_idx in first_line..end {
+            let line = self.current.line(line_idx);
+            match line.as_str() {
+                Some(s) => print!("{:3} | {}", line_idx + 1, s),
+                None => print!("{:3} | {}", line_idx + 1, line),
+            }
+        }
+        println!();
+    }
+}
+
+fn main() {
+    let mut editor = EditorBuffer::new("fn main() {\n    println!(\"hello\");\n}\n");
+
+    let line1_start = editor.current.line_to_char(1);
+    editor.insert(line1_start, "    // greet the user\n");
+    editor.insert(editor.current.len_chars(), "// end of file\n");
+
+    println!("--- After 2 edits ---");
+    editor.print_viewport(0, 5);
+
+    editor.undo();
+    println!("--- After undo ---");
+    editor.print_viewport(0, 5);
+
+    editor.redo();
+    println!("--- After redo ---");
+    editor.print_viewport(0, 5);
+
+    // Stream the final buffer directly into a `std::io::Write` sink without
+    // allocating an intermediate `String`.
+    let mut out: Vec<u8> = Vec::new();
+    editor.current.write_to(&mut out).unwrap();
+    println!("Streamed {} bytes via write_to.", out.len());
+}
